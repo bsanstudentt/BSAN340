@@ -28,6 +28,8 @@ st.markdown("""
 @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
 :root{--ink:#17251f;--muted:#6e7a73;--line:#e6ebe6;--paper:#f7f9f6;--green:#237c58;--lime:#c9f06d}
 html,body,[class*="css"]{font-family:'Manrope',sans-serif;color:var(--ink)}
+/* Keep viewers on the configured light theme and hide Streamlit's theme menu. */
+div[data-testid="stToolbar"]{display:none!important}
 .stApp{background:var(--paper)} .block-container{padding-top:2rem;max-width:1440px}
 [data-testid="stSidebar"]{background:#fff;border-right:1px solid var(--line)}
 [data-testid="stSidebar"] .block-container{padding-top:1.6rem}
@@ -57,6 +59,12 @@ def demo_data():
     churn=(rng.random(n)<(1/(1+np.exp(-(-2.5+.035*(55-spend)-.15*visits))))).astype(int)
     comments=rng.choice(["Love how easy this is to use", "The support team was really helpful", "It works but setup was confusing", "Fast delivery and great quality", "Not worth the price, disappointed", "Super happy with my purchase", "Average experience, nothing special", "The app keeps crashing and support was slow"],n)
     return pd.DataFrame({"customer_segment":segment,"marketing_spend":spend.round(1),"site_visits":visits,"satisfaction_score":score.round(1),"churned":churn,"customer_comment":comments})
+
+def credit_default_sample():
+    example_path=Path(__file__).parent/"data"/"credit_default.csv"
+    if not example_path.exists():
+        raise FileNotFoundError("The credit-default example file is missing from data/credit_default.csv.")
+    return pd.read_csv(example_path)
 
 def replace_source_data(frame, signature):
     st.session_state.source_data=frame.copy()
@@ -126,6 +134,123 @@ def select_ols_terms(model_data, outcome, candidates, method, criterion):
 
     return selected,current_fit,pd.DataFrame(trace)
 
+def render_credit_default_workflow(frame):
+    """Reproduce the notebook's split, two GLMs, classification, and ROC workflow."""
+    outcome_source="default payment next month"
+    required=[outcome_source,"LIMIT_BAL","BILL_AMT1","PAY_0"]
+    source_frame=st.session_state.get("source_data",frame)
+    active_columns=st.session_state.get("active_columns",source_frame.columns.tolist())
+    missing=[column for column in required if column not in source_frame.columns or column not in active_columns]
+    if missing:
+        st.info("Load the Credit default example and activate these required fields in Overview: " + ", ".join(missing) + ".")
+        return
+
+    credit=source_frame[required].copy().rename(columns={outcome_source:"Default"})
+    for column in credit.columns:
+        credit[column]=pd.to_numeric(credit[column],errors="coerce")
+    original_rows=len(credit)
+    credit=credit.dropna().copy()
+    credit["credit_limit_10k"]=credit["LIMIT_BAL"]/10000
+    credit["bill_amount_10k"]=credit["BILL_AMT1"]/10000
+    credit["payment_delay"]=pd.cut(
+        credit["PAY_0"],bins=[-np.inf,0,1,np.inf],
+        labels=["No recorded delay","1 month","2+ months"],ordered=False,
+    )
+    if credit["Default"].nunique()!=2 or set(credit["Default"].dropna().unique())!={0,1}:
+        st.error("The default outcome must contain both classes coded 0 and 1.")
+        return
+    if credit["payment_delay"].isna().any():
+        st.error("Some PAY_0 values could not be grouped into payment-delay categories.")
+        return
+    if credit["payment_delay"].nunique()<2:
+        st.error("At least two payment-delay categories are needed to fit Model 2.")
+        return
+
+    with st.expander("Notebook data preparation",expanded=False):
+        st.write("The workflow uses Default, LIMIT_BAL, BILL_AMT1, and PAY_0; removes incomplete records; scales the two monetary predictors to NT$10,000 units; and groups PAY_0 into no recorded delay, 1 month, or 2+ months.")
+        st.dataframe(pd.DataFrame({"Field":required,"Missing before cleaning":[int(source_frame[c].isna().sum()) for c in required],"Rows used after numeric conversion and complete-case filtering":[len(credit)]*len(required)}),use_container_width=True,hide_index=True)
+        st.caption("This notebook workflow starts from the raw source and applies its own complete-case filter, independent of the Overview page's imputation setting.")
+
+    controls=st.columns(2)
+    test_fraction=controls[0].slider("Testing sample (%)",10,40,20,help="The notebook uses 20% for testing.")/100
+    random_seed=int(controls[1].number_input("Random seed",min_value=0,max_value=100000,value=340,step=1,help="The notebook uses seed 340."))
+    if len(credit)<10 or credit["Default"].value_counts().min()<2:
+        st.warning("There are too few rows in one of the outcome classes for a stratified train/test split.")
+        return
+    try:
+        train,test=train_test_split(credit,test_size=test_fraction,random_state=random_seed,stratify=credit["Default"])
+        model1=smf.glm("Default ~ credit_limit_10k + bill_amount_10k",data=train,family=sm.families.Binomial()).fit()
+        model2=smf.glm("Default ~ credit_limit_10k + bill_amount_10k + payment_delay",data=train,family=sm.families.Binomial()).fit()
+    except Exception as error:
+        st.error(f"The notebook workflow could not fit the models: {error}")
+        return
+
+    st.markdown("#### Training and testing samples")
+    split_table=pd.DataFrame({"Sample":["Training","Testing"],"Customers":[len(train),len(test)],"Default share":[train["Default"].mean(),test["Default"].mean()]})
+    st.dataframe(split_table.style.format({"Default share":"{:.4f}"}),use_container_width=True,hide_index=True)
+
+    st.markdown("#### Training data summaries")
+    counts=train["Default"].value_counts().sort_index().rename("Customers").to_frame()
+    counts["Share"]=counts["Customers"]/len(train)
+    counts.index.name="Default"
+    delay=train.groupby("payment_delay",observed=True)["Default"].agg(["count","mean"]).rename(columns={"count":"Customers","mean":"Default share"})
+    summary_left,summary_right=st.columns(2)
+    summary_left.dataframe(counts.style.format({"Share":"{:.4f}"}),use_container_width=True)
+    summary_right.dataframe(train.groupby("Default")[["credit_limit_10k","bill_amount_10k"]].agg(["mean","median"]).style.format("{:.4f}"),use_container_width=True)
+    st.dataframe(delay.style.format({"Default share":"{:.4f}"}),use_container_width=True)
+    delay_plot=delay.reset_index()
+    delay_plot["Default share (%)"]=delay_plot["Default share"]*100
+    st.plotly_chart(px.bar(delay_plot,x="payment_delay",y="Default share (%)",labels={"payment_delay":"Recorded payment delay"},title="Training default percentage by payment-delay category",template="plotly_white",color_discrete_sequence=["#237c58"]),use_container_width=True)
+
+    st.markdown("#### Logistic model comparison")
+    fits=[("Model 1: Credit limit and bill",model1),("Model 2: Add delay categories",model2)]
+    fit_rows=[]
+    for name,fit in fits:
+        fit_rows.append({"Model":name,"Residual deviance":fit.deviance,"Residual df":fit.df_resid,"Mean residual deviance":fit.deviance/fit.df_resid,"AIC":fit.aic,"BIC":-2*fit.llf+np.log(fit.nobs)*len(fit.params)})
+    st.dataframe(pd.DataFrame(fit_rows).set_index("Model").style.format("{:.4f}"),use_container_width=True)
+    model_tabs=st.tabs(["Model 1 summary","Model 2 summary"])
+    with model_tabs[0]: st.code(model1.summary().as_text(),language="text")
+    with model_tabs[1]: st.code(model2.summary().as_text(),language="text")
+
+    training_cutoff=float(train["Default"].mean())
+    cutoff_choice=st.radio("Classification cutoff",["Training default share (notebook)","Choose a cutoff"],horizontal=True)
+    cutoff=training_cutoff if cutoff_choice.startswith("Training") else st.slider("Probability cutoff",0.01,0.99,0.50,0.01)
+    st.caption(f"Cutoff used: {cutoff:.4f} ({cutoff:.2%}). The notebook uses the training sample default share.")
+    fp_cost=st.number_input("Cost per false positive",min_value=0.0,value=1.0,step=1.0)
+    fn_cost=st.number_input("Cost per false negative",min_value=0.0,value=5.0,step=1.0)
+
+    test_probability=model2.predict(test)
+    test_prediction=(test_probability>=cutoff).astype(int)
+    matrix=confusion_matrix(test["Default"],test_prediction,labels=[1,0])
+    tp,fn,fp,tn=matrix.ravel()
+    st.markdown("#### Test-set classification rates (Model 2)")
+    st.dataframe(pd.DataFrame(matrix,index=["Actual 1 (default)","Actual 0 (no default)"],columns=["Predicted 1","Predicted 0"]),use_container_width=True)
+    denominator=len(test)
+    metrics={"Accuracy":(tp+tn)/denominator,"Misclassification rate":(fp+fn)/denominator,"True positive rate (sensitivity)":tp/(tp+fn) if tp+fn else np.nan,"False positive rate":fp/(fp+tn) if fp+tn else np.nan,"True negative rate (specificity)":tn/(fp+tn) if fp+tn else np.nan,"False negative rate":fn/(tp+fn) if tp+fn else np.nan,"Total cost":fp_cost*fp+fn_cost*fn}
+    st.dataframe(pd.Series(metrics,name="Model 2 testing results").to_frame().style.format("{:.4f}"),use_container_width=True)
+
+    st.markdown("#### Test-set ROC curves and AUC")
+    roc_tables=[]
+    auc_values=[]
+    for name,fit in fits:
+        probabilities=fit.predict(test)
+        fpr,tpr,_=roc_curve(test["Default"],probabilities)
+        auc_value=roc_auc_score(test["Default"],probabilities)
+        auc_values.append({"Model":name,"Testing AUC":auc_value})
+        roc_tables.append(pd.DataFrame({"False positive rate":fpr,"True positive rate":tpr,"Model":name}))
+    roc_frame=pd.concat(roc_tables,ignore_index=True)
+    fig=px.line(roc_frame,x="False positive rate",y="True positive rate",color="Model",title="ROC curve comparison (testing set)",template="plotly_white",color_discrete_sequence=["#5473a8","#237c58"])
+    fig.add_shape(type="line",x0=0,y0=0,x1=1,y1=1,line={"dash":"dash","color":"#98a59d"})
+    st.plotly_chart(fig,use_container_width=True)
+    st.dataframe(pd.DataFrame(auc_values).set_index("Model").style.format("{:.4f}"),use_container_width=True)
+
+    profiles=pd.DataFrame({"credit_limit_10k":[10,10,10],"bill_amount_10k":[5,5,5],"payment_delay":["No recorded delay","1 month","2+ months"]})
+    profiles["Default probability"]=model2.predict(profiles)
+    profiles["Predicted class"]=(profiles["Default probability"]>=training_cutoff).astype(int)
+    st.markdown("#### Notebook example customer profiles")
+    st.caption(f"Profile classes use the notebook training-share cutoff ({training_cutoff:.4f}).")
+    st.dataframe(profiles.style.format({"Default probability":"{:.4f}"}),use_container_width=True,hide_index=True)
+
 with st.sidebar:
     st.markdown('<div class="brand">◈ <span>data</span>lab</div>',unsafe_allow_html=True)
     st.markdown('<div class="eyebrow">WORKSPACE</div>',unsafe_allow_html=True)
@@ -151,6 +276,14 @@ with st.sidebar:
         st.session_state.ignore_upload_signature=hashlib.sha256(up.getvalue()).hexdigest() if up else None
         st.session_state.upload_message="Loaded the sample dataset"
         st.rerun()
+    if st.button("Load credit default example dataset",use_container_width=True):
+        try:
+            replace_source_data(credit_default_sample(),"credit_default")
+            st.session_state.ignore_upload_signature=hashlib.sha256(up.getvalue()).hexdigest() if up else None
+            st.session_state.upload_message="Loaded the credit default sample dataset"
+            st.rerun()
+        except Exception as error:
+            st.error(f"Could not load the credit default example: {error}")
     df=get_data()
     st.caption(f"{len(df):,} rows · {len(df.columns)} columns")
     st.markdown("<br><div class='panel-note'>A flexible workspace for exploring data and building statistical models.</div>",unsafe_allow_html=True)
@@ -326,63 +459,68 @@ elif page=="Clustering":
                 st.download_button("Download clustered data",result.to_csv(index=False),"clustered_data.csv","text/csv")
             else: st.warning("Choose fewer clusters than rows.")
 elif page=="Regression":
-    mode=st.radio("Model type",["Linear regression (OLS)","OLS variable selection","Logistic regression"],horizontal=True)
-    binary_targets=[c for c in df.columns if df[c].nunique(dropna=True)==2]
-    is_linear=mode.startswith("Linear") or mode=="OLS variable selection"
-    target_options=num if is_linear else binary_targets
-    if (is_linear and len(num)<2) or (mode.startswith("Logistic") and not binary_targets): st.info("Choose a numeric outcome for linear regression or a two-class outcome for logistic regression.")
-    else:
-        target=st.selectbox("Outcome variable",target_options)
-        predictor_options=[c for c in df.columns if c!=target and c not in [x for x in df.columns if df[x].dtype=='object' and df[x].nunique()>30]]
-        default_predictors=predictor_options if mode=="OLS variable selection" else [c for c in num if c!=target][:min(2,len(num)-1)]
-        predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors)
-        if predictors:
-            clean=df[[target]+predictors].dropna()
-            if mode=="OLS variable selection":
-                selector_controls=st.columns(2)
-                method=selector_controls[0].selectbox("Selection process",["Forward","Backward","Stepwise"],help="Stepwise selection can add and remove terms at each iteration.")
-                criterion=selector_controls[1].selectbox("Selection criterion",["AIC","BIC"],help="The procedure adds or removes a whole predictor term when it improves the selected information criterion.")
-                candidate_design=pd.get_dummies(clean[predictors],drop_first=True,dtype=float)
-                candidate_design=sm.add_constant(candidate_design,has_constant="add")
-                st.caption(f"Selection uses {len(clean):,} complete cases for every candidate model so the AIC/BIC scores are comparable.")
-                if len(clean)<=candidate_design.shape[1]:
-                    st.warning("There are too few complete rows for this candidate set. Choose fewer predictors or provide more data.")
+    regression_tab,credit_tab=st.tabs(["Standard regression","Credit default notebook workflow"])
+    with regression_tab:
+        mode=st.radio("Model type",["Linear regression (OLS)","OLS variable selection","Logistic regression"],horizontal=True)
+        binary_targets=[c for c in df.columns if df[c].nunique(dropna=True)==2]
+        is_linear=mode.startswith("Linear") or mode=="OLS variable selection"
+        target_options=num if is_linear else binary_targets
+        if (is_linear and len(num)<2) or (mode.startswith("Logistic") and not binary_targets): st.info("Choose a numeric outcome for linear regression or a two-class outcome for logistic regression.")
+        else:
+            target=st.selectbox("Outcome variable",target_options)
+            predictor_options=[c for c in df.columns if c!=target and c not in [x for x in df.columns if df[x].dtype=='object' and df[x].nunique()>30]]
+            default_predictors=predictor_options if mode=="OLS variable selection" else [c for c in num if c!=target][:min(2,len(num)-1)]
+            predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors)
+            if predictors:
+                clean=df[[target]+predictors].dropna()
+                if mode=="OLS variable selection":
+                    selector_controls=st.columns(2)
+                    method=selector_controls[0].selectbox("Selection process",["Forward","Backward","Stepwise"],help="Stepwise selection can add and remove terms at each iteration.")
+                    criterion=selector_controls[1].selectbox("Selection criterion",["AIC","BIC"],help="The procedure adds or removes a whole predictor term when it improves the selected information criterion.")
+                    candidate_design=pd.get_dummies(clean[predictors],drop_first=True,dtype=float)
+                    candidate_design=sm.add_constant(candidate_design,has_constant="add")
+                    st.caption(f"Selection uses {len(clean):,} complete cases for every candidate model so the AIC/BIC scores are comparable.")
+                    if len(clean)<=candidate_design.shape[1]:
+                        st.warning("There are too few complete rows for this candidate set. Choose fewer predictors or provide more data.")
+                    else:
+                        selected_terms,fit,selection_trace=select_ols_terms(clean,target,predictors,method,criterion)
+                        m=st.columns(4); m[0].metric("Selected terms",len(selected_terms)); m[1].metric("R²",f"{fit.rsquared:.3f}"); m[2].metric("Adjusted R²",f"{fit.rsquared_adj:.3f}"); m[3].metric(criterion,f"{getattr(fit,criterion.lower()):.1f}")
+                        st.markdown("#### Selected predictors")
+                        st.write(", ".join(selected_terms) if selected_terms else "No predictor improved the intercept-only model under this criterion.")
+                        st.markdown("#### Selection path")
+                        st.dataframe(selection_trace.style.format({"AIC":"{:.2f}","BIC":"{:.2f}"}),use_container_width=True,hide_index=True)
+                        st.markdown("#### Final OLS summary")
+                        st.code(fit.summary().as_text(),language="text")
+                elif mode.startswith("Linear"):
+                    X=sm.add_constant(pd.get_dummies(clean[predictors],drop_first=True,dtype=float)); y=clean[target]
+                    fit=sm.OLS(y,X).fit(); r2=fit.rsquared; adj=fit.rsquared_adj
+                    m=st.columns(4); m[0].metric("R²",f"{r2:.3f}"); m[1].metric("Adjusted R²",f"{adj:.3f}"); m[2].metric("AIC",f"{fit.aic:.1f}"); m[3].metric("BIC",f"{fit.bic:.1f}")
+                    st.markdown("#### Coefficients"); st.dataframe(pd.DataFrame({"Coefficient":fit.params,"Std. error":fit.bse,"t":fit.tvalues,"p-value":fit.pvalues}),use_container_width=True)
+                    c1,c2=st.columns(2); c1.metric("RMSE",f"{np.sqrt(fit.mse_resid):.3f}"); c2.metric("Observations",f"{int(fit.nobs):,}")
+                    actual=pd.DataFrame({"Actual":y,"Fitted":fit.fittedvalues,"Residual":fit.resid})
+                    d1,d2=st.columns(2)
+                    d1.plotly_chart(px.scatter(actual,x="Actual",y="Fitted",template="plotly_white",color_discrete_sequence=["#237c58"],title="Actual vs fitted values").add_shape(type="line",x0=float(actual["Actual"].min()),x1=float(actual["Actual"].max()),y0=float(actual["Actual"].min()),y1=float(actual["Actual"].max()),line={"dash":"dash","color":"#98a59d"}),use_container_width=True)
+                    d2.plotly_chart(px.scatter(actual,x="Fitted",y="Residual",template="plotly_white",color_discrete_sequence=["#5473a8"],title="Residuals vs fitted values").add_hline(y=0,line_dash="dash",line_color="#98a59d"),use_container_width=True)
+                    st.markdown("#### OLS model statistics"); st.dataframe(pd.DataFrame({"Metric":["R²","Adjusted R²","AIC","BIC","RMSE","F statistic","F-test p-value","Observations"],"Value":[r2,adj,fit.aic,fit.bic,np.sqrt(fit.mse_resid),fit.fvalue,fit.f_pvalue,int(fit.nobs)]}).set_index("Metric").style.format("{:.4f}"),use_container_width=True)
+                    st.expander("Full OLS summary").code(fit.summary().as_text())
                 else:
-                    selected_terms,fit,selection_trace=select_ols_terms(clean,target,predictors,method,criterion)
-                    m=st.columns(4); m[0].metric("Selected terms",len(selected_terms)); m[1].metric("R²",f"{fit.rsquared:.3f}"); m[2].metric("Adjusted R²",f"{fit.rsquared_adj:.3f}"); m[3].metric(criterion,f"{getattr(fit,criterion.lower()):.1f}")
-                    st.markdown("#### Selected predictors")
-                    st.write(", ".join(selected_terms) if selected_terms else "No predictor improved the intercept-only model under this criterion.")
-                    st.markdown("#### Selection path")
-                    st.dataframe(selection_trace.style.format({"AIC":"{:.2f}","BIC":"{:.2f}"}),use_container_width=True,hide_index=True)
-                    st.markdown("#### Final OLS summary")
-                    st.code(fit.summary().as_text(),language="text")
-            elif mode.startswith("Linear"):
-                X=sm.add_constant(pd.get_dummies(clean[predictors],drop_first=True,dtype=float)); y=clean[target]
-                fit=sm.OLS(y,X).fit(); r2=fit.rsquared; adj=fit.rsquared_adj
-                m=st.columns(4); m[0].metric("R²",f"{r2:.3f}"); m[1].metric("Adjusted R²",f"{adj:.3f}"); m[2].metric("AIC",f"{fit.aic:.1f}"); m[3].metric("BIC",f"{fit.bic:.1f}")
-                st.markdown("#### Coefficients"); st.dataframe(pd.DataFrame({"Coefficient":fit.params,"Std. error":fit.bse,"t":fit.tvalues,"p-value":fit.pvalues}),use_container_width=True)
-                c1,c2=st.columns(2); c1.metric("RMSE",f"{np.sqrt(fit.mse_resid):.3f}"); c2.metric("Observations",f"{int(fit.nobs):,}")
-                actual=pd.DataFrame({"Actual":y,"Fitted":fit.fittedvalues,"Residual":fit.resid})
-                d1,d2=st.columns(2)
-                d1.plotly_chart(px.scatter(actual,x="Actual",y="Fitted",template="plotly_white",color_discrete_sequence=["#237c58"],title="Actual vs fitted values").add_shape(type="line",x0=float(actual["Actual"].min()),x1=float(actual["Actual"].max()),y0=float(actual["Actual"].min()),y1=float(actual["Actual"].max()),line={"dash":"dash","color":"#98a59d"}),use_container_width=True)
-                d2.plotly_chart(px.scatter(actual,x="Fitted",y="Residual",template="plotly_white",color_discrete_sequence=["#5473a8"],title="Residuals vs fitted values").add_hline(y=0,line_dash="dash",line_color="#98a59d"),use_container_width=True)
-                st.markdown("#### OLS model statistics"); st.dataframe(pd.DataFrame({"Metric":["R²","Adjusted R²","AIC","BIC","RMSE","F statistic","F-test p-value","Observations"],"Value":[r2,adj,fit.aic,fit.bic,np.sqrt(fit.mse_resid),fit.fvalue,fit.f_pvalue,int(fit.nobs)]}).set_index("Metric").style.format("{:.4f}"),use_container_width=True)
-                st.expander("Full OLS summary").code(fit.summary().as_text())
-            else:
-                if clean[target].nunique()!=2: st.warning("Choose a binary outcome with exactly two classes.")
-                else:
-                    X=pd.get_dummies(clean[predictors],drop_first=True,dtype=float); y=clean[target]
-                    strat=y if y.value_counts().min()>=2 else None
-                    if len(y)>5:
-                        Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.25,random_state=42,stratify=strat)
-                        scaler=StandardScaler(); Xtr=scaler.fit_transform(Xtr); Xte=scaler.transform(Xte)
-                        model=LogisticRegression(max_iter=1000).fit(Xtr,ytr); pred=model.predict(Xte)
-                        m=st.columns(3); m[0].metric("Accuracy",f"{accuracy_score(yte,pred):.3f}"); m[1].metric("Test rows",len(yte)); m[2].metric("Classes",y.nunique())
-                        st.markdown("#### Confusion matrix"); st.dataframe(pd.DataFrame(confusion_matrix(yte,pred,labels=model.classes_),index=[f"Actual {x}" for x in model.classes_],columns=[f"Predicted {x}" for x in model.classes_]))
-                        st.markdown("#### Coefficients"); st.dataframe(pd.DataFrame({"Feature":X.columns,"Coefficient":model.coef_[0],"Odds ratio":np.exp(model.coef_[0])}).sort_values("Coefficient",key=abs,ascending=False),use_container_width=True,hide_index=True)
-                    else: st.warning("Provide more rows to fit logistic regression.")
-        else: st.info("Select at least one predictor.")
-    st.caption("OLS variable selection supports forward, backward, and bidirectional stepwise procedures using AIC or BIC. Logistic models use scikit-learn with a 75/25 holdout split.")
+                    if clean[target].nunique()!=2: st.warning("Choose a binary outcome with exactly two classes.")
+                    else:
+                        X=pd.get_dummies(clean[predictors],drop_first=True,dtype=float); y=clean[target]
+                        strat=y if y.value_counts().min()>=2 else None
+                        if len(y)>5:
+                            Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.25,random_state=42,stratify=strat)
+                            scaler=StandardScaler(); Xtr=scaler.fit_transform(Xtr); Xte=scaler.transform(Xte)
+                            model=LogisticRegression(max_iter=1000).fit(Xtr,ytr); pred=model.predict(Xte)
+                            m=st.columns(3); m[0].metric("Accuracy",f"{accuracy_score(yte,pred):.3f}"); m[1].metric("Test rows",len(yte)); m[2].metric("Classes",y.nunique())
+                            st.markdown("#### Confusion matrix"); st.dataframe(pd.DataFrame(confusion_matrix(yte,pred,labels=model.classes_),index=[f"Actual {x}" for x in model.classes_],columns=[f"Predicted {x}" for x in model.classes_]))
+                            st.markdown("#### Coefficients"); st.dataframe(pd.DataFrame({"Feature":X.columns,"Coefficient":model.coef_[0],"Odds ratio":np.exp(model.coef_[0])}).sort_values("Coefficient",key=abs,ascending=False),use_container_width=True,hide_index=True)
+                        else: st.warning("Provide more rows to fit logistic regression.")
+            else: st.info("Select at least one predictor.")
+        st.caption("OLS variable selection supports forward, backward, and bidirectional stepwise procedures using AIC or BIC. Logistic models use scikit-learn with a 75/25 holdout split.")
+    
+    with credit_tab:
+        render_credit_default_workflow(df)
 elif page=="AI assistant":
     st.markdown('<div class="panel-title">Your analysis copilot</div><div class="panel-note">Ask questions about your dataset, statistics, or next steps.</div><br>',unsafe_allow_html=True)
     try:
