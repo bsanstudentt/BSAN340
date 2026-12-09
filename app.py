@@ -4,13 +4,16 @@ import io
 import hashlib
 import os
 import re
+import copy
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.io as pio
 import streamlit as st
+from dotenv import load_dotenv
 from scipy.stats import chi2_contingency, kruskal, pearsonr, spearmanr
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
@@ -23,27 +26,41 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 import statsmodels.api as sm
 
+PALETTE={"ocean":"#5397AE","seafoam":"#A6C6C1","sand":"#E6E1CE","rose":"#DDBFB5","mauve":"#BAA6A5","ink":"#3D4749","muted":"#667174","paper":"#FAF8F4","surface":"#FFFFFF","line":"#E7E1DA"}
+CHART_COLORS=["#5397AE","#7FAEA9","#D1ADA1","#A89391","#62777A","#B59D65"]
+CORRELATION_SCALE=[[0,"#DDBFB5"],[0.5,"#E6E1CE"],[1,"#5397AE"]]
+plotly_theme=copy.deepcopy(pio.templates["plotly_white"])
+plotly_theme.layout.update(paper_bgcolor=PALETTE["paper"],plot_bgcolor=PALETTE["surface"],font={"family":"Manrope, sans-serif","color":PALETTE["ink"]},colorway=CHART_COLORS,xaxis={"gridcolor":PALETTE["line"],"zerolinecolor":PALETTE["mauve"],"linecolor":PALETTE["line"]},yaxis={"gridcolor":PALETTE["line"],"zerolinecolor":PALETTE["mauve"],"linecolor":PALETTE["line"]},legend={"bgcolor":"rgba(255,255,255,0.75)"})
+pio.templates["data_lab"]=plotly_theme
+pio.templates.default="data_lab"
+
+load_dotenv(dotenv_path=Path(__file__).parent/".env",override=False)
+
 st.set_page_config(page_title="Data Lab", page_icon="◈", layout="wide", initial_sidebar_state="expanded")
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
-:root{--ink:#17251f;--muted:#6e7a73;--line:#e6ebe6;--paper:#f7f9f6;--green:#237c58;--lime:#c9f06d}
+:root{--ink:#3D4749;--muted:#667174;--line:#E7E1DA;--paper:#FAF8F4;--surface:#FFFFFF;--ocean:#5397AE;--seafoam:#A6C6C1;--sand:#E6E1CE;--rose:#DDBFB5;--mauve:#BAA6A5}
 html,body,[class*="css"]{font-family:'Manrope',sans-serif;color:var(--ink)}
 /* Keep viewers on the configured light theme and hide Streamlit's theme menu. */
 div[data-testid="stToolbar"]{display:none!important}
 .stApp{background:var(--paper)} .block-container{padding-top:2rem;max-width:1440px}
-[data-testid="stSidebar"]{background:#fff;border-right:1px solid var(--line)}
+[data-testid="stSidebar"]{background:#F0F5F2;border-right:1px solid var(--line)}
 [data-testid="stSidebar"] .block-container{padding-top:1.6rem}
 .brand{font-weight:800;font-size:1.25rem;letter-spacing:-.04em;margin-bottom:1.7rem}
-.brand span{color:var(--green)} .eyebrow{font:500 .68rem 'DM Mono';letter-spacing:.13em;text-transform:uppercase;color:var(--green)}
+.brand span{color:var(--ocean)} .eyebrow{font:500 .68rem 'DM Mono';letter-spacing:.13em;text-transform:uppercase;color:#346F80}
 h1{font-weight:800!important;letter-spacing:-.055em!important;font-size:2.45rem!important;margin:.25rem 0 .35rem!important}
 .sub{color:var(--muted);font-size:.95rem;margin-bottom:1.6rem}
-.panel{background:white;border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:14px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin-bottom:14px}
 .panel-title{font-size:.9rem;font-weight:700;margin-bottom:.2rem}.panel-note{color:var(--muted);font-size:.78rem}
-[data-testid="stMetric"]{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+[data-testid="stMetric"]{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
 [data-testid="stMetricLabel"]{color:var(--muted)} [data-testid="stMetricValue"]{font-weight:800;letter-spacing:-.04em}
 .stButton>button{border-radius:8px;font-weight:700;border:1px solid var(--line)}
-div[data-testid="stFileUploader"]{background:#fff;border:1px dashed #b9c9bf;border-radius:12px;padding:10px}
+div[data-testid="stFileUploader"]{background:var(--surface);border:1px dashed var(--seafoam);border-radius:12px;padding:10px}
+button[kind="primary"]{background:#3C788A!important;border-color:#3C788A!important;color:#fff!important}
+button[kind="primary"]:hover{background:#326F82!important;border-color:#326F82!important;color:#fff!important}
+.stButton>button:not([kind="primary"]):hover{border-color:var(--ocean)!important;color:#346F80!important}
+a{color:#346F80}
 code{font-family:'DM Mono'}
 </style>
 """, unsafe_allow_html=True)
@@ -66,6 +83,15 @@ def replace_source_data(frame, signature):
     st.session_state.data_signature=signature
     st.session_state.active_columns=frame.columns.tolist()
     st.session_state.missing_action="Keep missing values"
+    st.session_state.created_columns=[]
+
+def unique_derived_name(base_name, existing_columns, created_columns):
+    if base_name not in existing_columns or base_name in created_columns:
+        return base_name
+    suffix=2
+    while f"{base_name}_{suffix}" in existing_columns:
+        suffix+=1
+    return f"{base_name}_{suffix}"
 
 def get_data():
     if "source_data" not in st.session_state:
@@ -83,20 +109,36 @@ def get_data():
             data.loc[:,numeric]=data[numeric].fillna(values)
     return data
 
-def fit_ols_terms(model_data, outcome, terms):
+def encode_predictors(frame, predictors, references=None, categorical_terms=None, category_levels=None):
+    """One-hot encode categorical predictors, honoring a chosen reference level."""
+    references=references or {}
+    categorical_terms=set(categorical_terms or [])
+    category_levels=category_levels or {}
+    design=frame[predictors].copy()
+    for column in predictors:
+        if column in categorical_terms or not pd.api.types.is_numeric_dtype(design[column]):
+            observed=design[column].dropna().unique().tolist()
+            categories=list(category_levels.get(column,sorted(observed,key=lambda value:str(value))))
+            reference=references.get(column)
+            if reference in categories:
+                categories=[reference]+[value for value in categories if value!=reference]
+            design[column]=pd.Categorical(design[column],categories=categories,ordered=False)
+    return pd.get_dummies(design,drop_first=True,dtype=float)
+
+def fit_ols_terms(model_data, outcome, terms, references=None, categorical_terms=None, category_levels=None):
     if terms:
-        design=pd.get_dummies(model_data[terms],drop_first=True,dtype=float)
+        design=encode_predictors(model_data,terms,references,categorical_terms,category_levels)
         design=sm.add_constant(design,has_constant="add")
     else:
         design=pd.DataFrame({"const":np.ones(len(model_data))},index=model_data.index)
     return sm.OLS(model_data[outcome],design).fit()
 
-def select_ols_terms(model_data, outcome, candidates, method, criterion):
+def select_ols_terms(model_data, outcome, candidates, method, criterion, references=None, categorical_terms=None, category_levels=None):
     """Select whole source columns by minimizing AIC or BIC on fixed complete cases."""
     score_name=criterion.lower()
     selected=list(candidates) if method=="Backward" else []
     remaining=[term for term in candidates if term not in selected]
-    current_fit=fit_ols_terms(model_data,outcome,selected)
+    current_fit=fit_ols_terms(model_data,outcome,selected,references,categorical_terms,category_levels)
     current_score=float(getattr(current_fit,score_name))
     trace=[{"Step":0,"Action":"Start","Term":"All candidate terms" if method=="Backward" else "Intercept only","AIC":current_fit.aic,"BIC":current_fit.bic}]
     step=0
@@ -105,7 +147,7 @@ def select_ols_terms(model_data, outcome, candidates, method, criterion):
         tested=[]
         for term in terms:
             trial=(selected+[term]) if operation=="Add" else [item for item in selected if item!=term]
-            fit=fit_ols_terms(model_data,outcome,trial)
+            fit=fit_ols_terms(model_data,outcome,trial,references,categorical_terms,category_levels)
             value=float(getattr(fit,score_name))
             if np.isfinite(value): tested.append((value,term,fit))
         return min(tested,key=lambda item:item[0]) if tested else None
@@ -167,6 +209,69 @@ st.markdown('<div class="sub">Upload a dataset, explore patterns, and build inte
 
 if page=="Overview":
     source=st.session_state.source_data
+    st.markdown('<div class="panel-title">Clean and prepare data</div><div class="panel-note">Create analysis-ready copies while preserving the original columns. Review suggested unit conversions before applying them.</div><br>',unsafe_allow_html=True)
+    scale_tab,group_tab=st.tabs(["Scale numeric units","Group category levels"])
+    with scale_tab:
+        numeric_source=source.select_dtypes(include=np.number).columns.tolist()
+        if not numeric_source:
+            st.info("This dataset has no numeric columns to scale.")
+        else:
+            scale_col=st.selectbox("Numeric variable",numeric_source,key="clean_scale_column")
+            scale_name=scale_col.lower()
+            area_name=bool(re.search(r"sq\s*\.?\s*ft|sqft|square[_ ]?(foot|feet|footage)|floor[_ ]?area",scale_name))
+            money_name=bool(re.search(r"dollar|currency|amount|amt|usd|price|cost|expense|revenue|income|budget|balance|limit|salary|wage|sales|payment|value",scale_name))
+            max_abs=pd.to_numeric(source[scale_col],errors="coerce").abs().max()
+            suggestion=1000 if area_name else (10000 if money_name and pd.notna(max_abs) and max_abs>=1000 else 1000)
+            suggestions=["1,000","10,000","100,000","Custom"]
+            default_option={1000:0,10000:1,100000:2}.get(suggestion,0)
+            factor_choice=st.selectbox("Divide by",suggestions,index=default_option,key="clean_scale_factor")
+            if factor_choice=="Custom":
+                divisor=float(st.number_input("Custom divisor",min_value=0.000001,value=1000.0,step=1000.0,format="%.6f",key="clean_scale_custom_factor"))
+            else:
+                divisor=float(factor_choice.replace(",",""))
+            suffix=f"{divisor:g}".replace(".","_")
+            scale_output=unique_derived_name(f"{scale_col}_per_{suffix}",source.columns.tolist(),st.session_state.get("created_columns",[]))
+            st.caption(f"Suggested divisor: {suggestion:,} based on the column name and values. Current absolute maximum: {max_abs:,.3g}. Output column: {scale_output}.")
+            if st.button("Create scaled copy",key="create_scaled_variable",type="primary"):
+                updated=source.copy()
+                updated[scale_output]=pd.to_numeric(updated[scale_col],errors="coerce")/divisor
+                st.session_state.source_data=updated
+                st.session_state.created_columns=list(dict.fromkeys(st.session_state.get("created_columns",[])+[scale_output]))
+                active=st.session_state.get("active_columns",source.columns.tolist())
+                st.session_state.active_columns=list(dict.fromkeys(active+[scale_output]))
+                st.success(f"Created {scale_output}; the original {scale_col} is unchanged.")
+                source=updated
+    with group_tab:
+        groupable=[column for column in source.columns if (not pd.api.types.is_numeric_dtype(source[column]) or source[column].nunique(dropna=True)<=50)]
+        if not groupable:
+            st.info("No categorical or low-cardinality columns are available to group.")
+        else:
+            group_col=st.selectbox("Variable whose levels to combine",groupable,key="clean_group_column")
+            group_levels=sorted(source[group_col].dropna().unique().tolist(),key=lambda value:str(value))
+            merge_levels=st.multiselect("Select levels to combine",group_levels,key=f"clean_group_levels_{group_col}")
+            new_level=st.text_input("Label for combined level",value="Other",key=f"clean_group_label_{group_col}")
+            group_output=unique_derived_name(f"{group_col}_grouped",source.columns.tolist(),st.session_state.get("created_columns",[]))
+            st.caption(f"Creates {group_output} and retains the original {group_col} variable.")
+            if st.button("Create grouped variable",key="create_grouped_variable",disabled=len(merge_levels)<2 or not new_level.strip()):
+                updated=source.copy()
+                values=updated[group_col].astype("object")
+                updated[group_output]=values.where(~updated[group_col].isin(merge_levels),new_level.strip())
+                st.session_state.source_data=updated
+                st.session_state.created_columns=list(dict.fromkeys(st.session_state.get("created_columns",[])+[group_output]))
+                active=st.session_state.get("active_columns",source.columns.tolist())
+                st.session_state.active_columns=list(dict.fromkeys(active+[group_output]))
+                st.success(f"Created {group_output} with {len(merge_levels)} levels combined as {new_level.strip()}.")
+                source=updated
+    created_columns=[column for column in st.session_state.get("created_columns",[]) if column in source.columns]
+    if created_columns:
+        remove_col=st.selectbox("Created variables to remove",created_columns,key="clean_remove_column")
+        if st.button("Remove selected created variable",key="remove_created_variable"):
+            source=source.drop(columns=[remove_col])
+            st.session_state.source_data=source
+            st.session_state.active_columns=[column for column in st.session_state.get("active_columns",[]) if column!=remove_col]
+            st.session_state.created_columns=[column for column in created_columns if column!=remove_col]
+            st.rerun()
+    st.divider()
     st.markdown('<div class="panel-title">Variables and missing data</div><div class="panel-note">Choose which columns are active. All summaries and analyses use the selected columns.</div>',unsafe_allow_html=True)
     all_cols,none_cols=st.columns([1,1])
     if all_cols.button("Select all variables",use_container_width=True):
@@ -195,7 +300,7 @@ if page=="Overview":
     with right:
         st.markdown('<div class="panel-title">Column types</div><div class="panel-note">Composition of your dataset</div>',unsafe_allow_html=True)
         typ=pd.DataFrame({"Type":["Numeric","Categorical","Date/time"],"Columns":[len(num),len(cats),len(df.select_dtypes(include=['datetime']).columns)]})
-        st.plotly_chart(px.pie(typ,names="Type",values="Columns",hole=.68,color_discrete_sequence=["#237c58","#c9f06d","#b9c9bf"]),use_container_width=True)
+        st.plotly_chart(px.pie(typ,names="Type",values="Columns",hole=.68,color_discrete_sequence=CHART_COLORS),use_container_width=True)
     st.markdown('<div class="panel-title">Data quality</div><div class="panel-note">Missing values and uniqueness by column</div>',unsafe_allow_html=True)
     quality=pd.DataFrame({"Column":df.columns,"Type":[str(x) for x in df.dtypes],"Missing":df.isna().sum().values,"Missing %":(df.isna().mean()*100).round(1).values,"Unique":df.nunique().values})
     st.dataframe(quality,use_container_width=True,hide_index=True)
@@ -207,11 +312,11 @@ elif page=="Explore":
         st.markdown("#### Results")
         if view=="Distribution":
             if pd.api.types.is_numeric_dtype(df[x]):
-                st.plotly_chart(px.histogram(df,x=x,marginal="box",color_discrete_sequence=["#237c58"],template="plotly_white",title=f"Distribution of {x}"),use_container_width=True)
+                st.plotly_chart(px.histogram(df,x=x,marginal="box",color_discrete_sequence=CHART_COLORS,template="data_lab",title=f"Distribution of {x}"),use_container_width=True)
             else:
                 category_values=df[x].astype("object").where(df[x].notna(),"(missing)")
                 freq=category_values.value_counts().head(30).rename_axis(x).reset_index(name="Count")
-                st.plotly_chart(px.bar(freq,x="Count",y=x,orientation="h",template="plotly_white",title=f"Frequency of {x}",color_discrete_sequence=["#237c58"]),use_container_width=True)
+                st.plotly_chart(px.bar(freq,x="Count",y=x,orientation="h",template="data_lab",title=f"Frequency of {x}",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.dataframe(freq,use_container_width=True,hide_index=True)
         elif view=="Relationships":
             compare_options=[column for column in df.columns if column!=x]
@@ -231,7 +336,7 @@ elif page=="Explore":
                             method=st.selectbox("Correlation measure",["Pearson","Spearman"],key=f"corr_method_{pair_number}_{x}_{y}")
                             statistic,p_value=(pearsonr(pair[x],pair[y]) if method=="Pearson" else spearmanr(pair[x],pair[y]))
                             a,b,c=st.columns(3); a.metric(method+" correlation",f"{statistic:.3f}"); b.metric("p-value",f"{p_value:.4g}"); c.metric("Complete pairs",f"{len(pair):,}")
-                            fig=px.scatter(pair,x=x,y=y,trendline="ols",template="plotly_white",color_discrete_sequence=["#237c58"],title=f"{y} vs. {x} with OLS trend line")
+                            fig=px.scatter(pair,x=x,y=y,trendline="ols",template="data_lab",color_discrete_sequence=CHART_COLORS,title=f"{y} vs. {x} with OLS trend line")
                             st.plotly_chart(fig,use_container_width=True)
                             st.caption("Correlation describes the strength of a linear or rank association; it does not establish cause and effect.")
                     elif not x_is_numeric and not y_is_numeric:
@@ -251,12 +356,12 @@ elif page=="Explore":
                             if chart_style=="Filled (row percentages)":
                                 plot_table=counts.div(counts.sum(axis=1),axis=0).mul(100)
                                 plot_data=plot_table.stack().rename("Percent").reset_index()
-                                fig=px.bar(plot_data,x=x,y="Percent",color=y,barmode="stack",template="plotly_white",labels={"Percent":"Percent within category"},title=f"{y} mix within each {x} category",color_discrete_sequence=["#237c58","#a0c83c","#5473a8","#e18c54"])
+                                fig=px.bar(plot_data,x=x,y="Percent",color=y,barmode="stack",template="data_lab",labels={"Percent":"Percent within category"},title=f"{y} mix within each {x} category",color_discrete_sequence=CHART_COLORS)
                                 fig.update_yaxes(range=[0,100])
                             else:
                                 plot_data=counts.stack().rename("Count").reset_index()
                                 mode="group" if chart_style=="Dodged counts" else "stack"
-                                fig=px.bar(plot_data,x=x,y="Count",color=y,barmode=mode,template="plotly_white",title=f"{y} counts across {x} categories",color_discrete_sequence=["#237c58","#a0c83c","#5473a8","#e18c54"])
+                                fig=px.bar(plot_data,x=x,y="Count",color=y,barmode=mode,template="data_lab",title=f"{y} counts across {x} categories",color_discrete_sequence=CHART_COLORS)
                             st.plotly_chart(fig,use_container_width=True)
                     else:
                         numeric_col=x if x_is_numeric else y
@@ -266,9 +371,9 @@ elif page=="Explore":
                         else:
                             graph=st.selectbox("Numeric-by-category graph",["Box plot","Violin plot","Box plot with points"],key=f"num_cat_graph_{pair_number}_{x}_{y}")
                             if graph=="Violin plot":
-                                fig=px.violin(pair,x=category_col,y=numeric_col,color=category_col,box=True,points="outliers",template="plotly_white",title=f"{numeric_col} by {category_col}")
+                                fig=px.violin(pair,x=category_col,y=numeric_col,color=category_col,box=True,points="outliers",template="data_lab",title=f"{numeric_col} by {category_col}")
                             else:
-                                fig=px.box(pair,x=category_col,y=numeric_col,color=category_col,points="all" if graph=="Box plot with points" else "outliers",template="plotly_white",title=f"{numeric_col} by {category_col}")
+                                fig=px.box(pair,x=category_col,y=numeric_col,color=category_col,points="all" if graph=="Box plot with points" else "outliers",template="data_lab",title=f"{numeric_col} by {category_col}")
                             st.plotly_chart(fig,use_container_width=True)
                             groups=pair.groupby(category_col,observed=True)[numeric_col]
                             group_summary=groups.agg(["count","mean","median","std"]).rename(columns={"count":"Count","mean":"Mean","median":"Median","std":"Std. dev."}).reset_index()
@@ -310,16 +415,16 @@ elif page=="Visualize":
             group_options=["None"]+cats
             group=st.selectbox("Split by category (optional)",group_options)
             if chart.startswith("Distribution"):
-                fig=px.histogram(df,x=x,color=group if group!="None" else None,marginal="box",template="plotly_white",color_discrete_sequence=["#237c58","#a0c83c","#5473a8"])
+                fig=px.histogram(df,x=x,color=group if group!="None" else None,marginal="box",template="data_lab",color_discrete_sequence=CHART_COLORS)
             else:
-                fig=px.box(df,x=group if group!="None" else None,y=x,color=group if group!="None" else None,points="outliers",template="plotly_white",color_discrete_sequence=["#237c58","#a0c83c","#5473a8"])
+                fig=px.box(df,x=group if group!="None" else None,y=x,color=group if group!="None" else None,points="outliers",template="data_lab",color_discrete_sequence=CHART_COLORS)
             st.plotly_chart(fig,use_container_width=True)
     elif chart=="Relationship · scatter plot":
         if len(num)<2: st.info("Choose at least two numeric columns to visualize a relationship.")
         else:
             x=st.selectbox("X axis",num); y=st.selectbox("Y axis",[v for v in num if v!=x]); color=st.selectbox("Color by (optional)",["None"]+cats)
             fitline=st.checkbox("Add linear trend line",value=True)
-            st.plotly_chart(px.scatter(df,x=x,y=y,color=color if color!="None" else None,trendline="ols" if fitline else None,template="plotly_white",color_discrete_sequence=["#237c58","#a0c83c","#5473a8"]),use_container_width=True)
+            st.plotly_chart(px.scatter(df,x=x,y=y,color=color if color!="None" else None,trendline="ols" if fitline else None,template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
     elif chart=="Category · bar chart":
         if not cats: st.info("Add a categorical column to make a frequency chart.")
         else:
@@ -327,14 +432,14 @@ elif page=="Visualize":
             if metric=="Count": summary=df[category].fillna("(missing)").value_counts().head(30).rename_axis(category).reset_index(name="Count")
             else: summary=df.groupby(category,dropna=False)[metric].mean().sort_values(ascending=False).head(30).rename("Mean").reset_index()
             value="Count" if metric=="Count" else "Mean"
-            st.plotly_chart(px.bar(summary.sort_values(value),x=value,y=category,orientation="h",template="plotly_white",color_discrete_sequence=["#237c58"]),use_container_width=True)
+            st.plotly_chart(px.bar(summary.sort_values(value),x=value,y=category,orientation="h",template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
             st.dataframe(summary,use_container_width=True,hide_index=True)
     elif chart=="Correlation · heatmap":
         if len(num)<2: st.info("Add at least two numeric variables to calculate correlations.")
         else:
             method=st.selectbox("Correlation method",["pearson","spearman","kendall"])
             corr=df[num].corr(method=method)
-            st.plotly_chart(px.imshow(corr,text_auto=".2f",zmin=-1,zmax=1,color_continuous_scale="RdYlGn",aspect="auto",template="plotly_white",labels={"color":"Correlation"}),use_container_width=True)
+            st.plotly_chart(px.imshow(corr,text_auto=".2f",zmin=-1,zmax=1,color_continuous_scale=CORRELATION_SCALE,aspect="auto",template="data_lab",labels={"color":"Correlation"}),use_container_width=True)
             st.dataframe(corr.style.format("{:.3f}"),use_container_width=True)
     else:
         st.info("This dataset has no numeric or categorical fields available for a chart. Summary tables are below.")
@@ -360,7 +465,7 @@ elif page=="Text analysis":
                 scores=texts.map(lambda v: analyzer.polarity_scores(v)['compound'])
                 label=scores.map(lambda x:"Positive" if x>=.05 else "Negative" if x<=-.05 else "Neutral")
                 cc=st.columns(3); cc[0].metric("Positive",f"{(label=='Positive').mean():.0%}"); cc[1].metric("Neutral",f"{(label=='Neutral').mean():.0%}"); cc[2].metric("Negative",f"{(label=='Negative').mean():.0%}")
-                st.plotly_chart(px.histogram(pd.DataFrame({"VADER compound score":scores}),x="VADER compound score",nbins=24,color_discrete_sequence=["#237c58"]),use_container_width=True)
+                st.plotly_chart(px.histogram(pd.DataFrame({"VADER compound score":scores}),x="VADER compound score",nbins=24,color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.dataframe(pd.DataFrame({"Text":texts,"VADER score":scores,"Sentiment":label}).head(25),use_container_width=True,hide_index=True)
             except ImportError: st.warning("Install vaderSentiment to enable VADER scoring.")
         with t2:
@@ -368,7 +473,7 @@ elif page=="Text analysis":
             try:
                 vec=CountVectorizer(stop_words="english",ngram_range=(ngram,ngram),max_features=20)
                 mat=vec.fit_transform(texts); freq=np.asarray(mat.sum(axis=0)).ravel(); words=vec.get_feature_names_out(); pairs=sorted(zip(words,freq),key=lambda z:-z[1])[:15]
-                if pairs: st.plotly_chart(px.bar(pd.DataFrame(pairs,columns=["Phrase","Count"]).sort_values("Count"),x="Count",y="Phrase",orientation="h",color_discrete_sequence=["#237c58"]),use_container_width=True)
+                if pairs: st.plotly_chart(px.bar(pd.DataFrame(pairs,columns=["Phrase","Count"]).sort_values("Count"),x="Count",y="Phrase",orientation="h",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 else: st.info("No phrases found.")
             except ValueError: st.info("Not enough text to extract phrases.")
         with t3: st.dataframe(texts.rename("Text").to_frame(),use_container_width=True)
@@ -385,7 +490,7 @@ elif page=="Clustering":
                 result=df.copy(); result["Cluster"]=labels.astype(str)
                 score=silhouette_score(X,labels,sample_size=min(2000,len(X)),random_state=42) if len(set(labels))>1 else None
                 c1,c2=st.columns(2); c1.metric("Silhouette score",f"{score:.3f}" if score is not None else "—"); c2.metric("Features",len(features))
-                st.plotly_chart(px.scatter(result,x=features[xidx],y=features[yidx],color="Cluster",template="plotly_white",color_discrete_sequence=["#237c58","#a0c83c","#5473a8","#e18c54","#9a6d9e"]),use_container_width=True)
+                st.plotly_chart(px.scatter(result,x=features[xidx],y=features[yidx],color="Cluster",template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.download_button("Download clustered data",result.to_csv(index=False),"clustered_data.csv","text/csv")
             else: st.warning("Choose fewer clusters than rows.")
 elif page=="Regression":
@@ -401,17 +506,28 @@ elif page=="Regression":
         predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors)
         if predictors:
             clean=df[[target]+predictors].dropna()
+            references={}
+            low_card_numeric=[column for column in predictors if pd.api.types.is_numeric_dtype(clean[column]) and 1<clean[column].nunique()<=20]
+            categorical_terms=st.multiselect("Treat numeric predictors as categories (optional)",low_card_numeric,key=f"categorical_numeric_{mode}",help="Use this for coded groups such as 1/2/3. These predictors will be one-hot encoded instead of treated as continuous numbers.")
+            categorical_predictors=[column for column in predictors if not pd.api.types.is_numeric_dtype(clean[column]) and clean[column].nunique()>1]+categorical_terms
+            category_levels={column:sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value)) for column in categorical_predictors}
+            if categorical_predictors:
+                with st.expander("Categorical predictor settings",expanded=True):
+                    st.caption("Choose the reference category for each categorical predictor. Coefficients for its other levels are interpreted relative to this category.")
+                    for column in categorical_predictors:
+                        levels=sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value))
+                        references[column]=st.selectbox(f"Reference category for {column}",levels,index=0,key=f"reference_{column}_{mode}")
             if mode=="OLS variable selection":
                 selector_controls=st.columns(2)
                 method=selector_controls[0].selectbox("Selection process",["Forward","Backward","Stepwise"],help="Stepwise selection can add and remove terms at each iteration.")
                 criterion=selector_controls[1].selectbox("Selection criterion",["AIC","BIC"],help="The procedure adds or removes a whole predictor term when it improves the selected information criterion.")
-                candidate_design=pd.get_dummies(clean[predictors],drop_first=True,dtype=float)
+                candidate_design=encode_predictors(clean,predictors,references,categorical_terms,category_levels)
                 candidate_design=sm.add_constant(candidate_design,has_constant="add")
                 st.caption(f"Selection uses {len(clean):,} complete cases for every candidate model so the AIC/BIC scores are comparable.")
                 if len(clean)<=candidate_design.shape[1]:
                     st.warning("There are too few complete rows for this candidate set. Choose fewer predictors or provide more data.")
                 else:
-                    selected_terms,fit,selection_trace=select_ols_terms(clean,target,predictors,method,criterion)
+                    selected_terms,fit,selection_trace=select_ols_terms(clean,target,predictors,method,criterion,references,categorical_terms,category_levels)
                     m=st.columns(4); m[0].metric("Selected terms",len(selected_terms)); m[1].metric("R²",f"{fit.rsquared:.3f}"); m[2].metric("Adjusted R²",f"{fit.rsquared_adj:.3f}"); m[3].metric(criterion,f"{getattr(fit,criterion.lower()):.1f}")
                     st.markdown("#### Selected predictors")
                     st.write(", ".join(selected_terms) if selected_terms else "No predictor improved the intercept-only model under this criterion.")
@@ -420,21 +536,50 @@ elif page=="Regression":
                     st.markdown("#### Final OLS summary")
                     st.code(fit.summary().as_text(),language="text")
             elif mode.startswith("Linear"):
-                X=sm.add_constant(pd.get_dummies(clean[predictors],drop_first=True,dtype=float)); y=clean[target]
+                X=sm.add_constant(encode_predictors(clean,predictors,references,categorical_terms,category_levels),has_constant="add"); y=clean[target]
                 fit=sm.OLS(y,X).fit(); r2=fit.rsquared; adj=fit.rsquared_adj
                 m=st.columns(4); m[0].metric("R²",f"{r2:.3f}"); m[1].metric("Adjusted R²",f"{adj:.3f}"); m[2].metric("AIC",f"{fit.aic:.1f}"); m[3].metric("BIC",f"{fit.bic:.1f}")
                 st.markdown("#### Coefficients"); st.dataframe(pd.DataFrame({"Coefficient":fit.params,"Std. error":fit.bse,"t":fit.tvalues,"p-value":fit.pvalues}),use_container_width=True)
                 c1,c2=st.columns(2); c1.metric("RMSE",f"{np.sqrt(fit.mse_resid):.3f}"); c2.metric("Observations",f"{int(fit.nobs):,}")
                 actual=pd.DataFrame({"Actual":y,"Fitted":fit.fittedvalues,"Residual":fit.resid})
                 d1,d2=st.columns(2)
-                d1.plotly_chart(px.scatter(actual,x="Actual",y="Fitted",template="plotly_white",color_discrete_sequence=["#237c58"],title="Actual vs fitted values").add_shape(type="line",x0=float(actual["Actual"].min()),x1=float(actual["Actual"].max()),y0=float(actual["Actual"].min()),y1=float(actual["Actual"].max()),line={"dash":"dash","color":"#98a59d"}),use_container_width=True)
-                d2.plotly_chart(px.scatter(actual,x="Fitted",y="Residual",template="plotly_white",color_discrete_sequence=["#5473a8"],title="Residuals vs fitted values").add_hline(y=0,line_dash="dash",line_color="#98a59d"),use_container_width=True)
+                d1.plotly_chart(px.scatter(actual,x="Actual",y="Fitted",template="data_lab",color_discrete_sequence=CHART_COLORS,title="Actual vs fitted values").add_shape(type="line",x0=float(actual["Actual"].min()),x1=float(actual["Actual"].max()),y0=float(actual["Actual"].min()),y1=float(actual["Actual"].max()),line={"dash":"dash","color":PALETTE["mauve"]}),use_container_width=True)
+                d2.plotly_chart(px.scatter(actual,x="Fitted",y="Residual",template="data_lab",color_discrete_sequence=CHART_COLORS,title="Residuals vs fitted values").add_hline(y=0,line_dash="dash",line_color=PALETTE["mauve"]),use_container_width=True)
                 st.markdown("#### OLS model statistics"); st.dataframe(pd.DataFrame({"Metric":["R²","Adjusted R²","AIC","BIC","RMSE","F statistic","F-test p-value","Observations"],"Value":[r2,adj,fit.aic,fit.bic,np.sqrt(fit.mse_resid),fit.fvalue,fit.f_pvalue,int(fit.nobs)]}).set_index("Metric").style.format("{:.4f}"),use_container_width=True)
                 st.expander("Full OLS summary").code(fit.summary().as_text())
+                st.markdown("#### Predict an outcome from the fitted model")
+                st.caption("Enter values for the selected predictors. Categorical inputs use the same levels and reference categories as the fitted model.")
+                with st.form("linear_model_prediction_form"):
+                    prediction_values={}
+                    prediction_columns=st.columns(min(3,len(predictors)))
+                    for index,column in enumerate(predictors):
+                        control=prediction_columns[index%len(prediction_columns)]
+                        is_categorical=(not pd.api.types.is_numeric_dtype(clean[column])) or column in categorical_terms
+                        if is_categorical:
+                            levels=category_levels.get(column,sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value)))
+                            default_level=references.get(column,levels[0])
+                            prediction_values[column]=control.selectbox(column,levels,index=levels.index(default_level),format_func=str)
+                        else:
+                            numeric_values=pd.to_numeric(clean[column],errors="coerce")
+                            numeric_values=numeric_values[np.isfinite(numeric_values)]
+                            default_value=float(numeric_values.median()) if len(numeric_values) else 0.0
+                            step=max(abs(default_value)*0.01,0.01)
+                            prediction_values[column]=control.number_input(column,value=default_value,step=step,format="%.6g")
+                    calculate_prediction=st.form_submit_button("Calculate predicted outcome",type="primary")
+                if calculate_prediction:
+                    prediction_row=pd.DataFrame([prediction_values])
+                    prediction_design=encode_predictors(prediction_row,predictors,references,categorical_terms,category_levels)
+                    prediction_design=sm.add_constant(prediction_design,has_constant="add").reindex(columns=X.columns,fill_value=0)
+                    predicted=fit.get_prediction(prediction_design).summary_frame(alpha=0.05).iloc[0]
+                    prediction_metric,confidence_metric,individual_metric=st.columns(3)
+                    prediction_metric.metric("Predicted "+target,f"{predicted['mean']:.4f}")
+                    confidence_metric.metric("95% confidence interval",f"{predicted['mean_ci_lower']:.4f} to {predicted['mean_ci_upper']:.4f}")
+                    individual_metric.metric("95% prediction interval",f"{predicted['obs_ci_lower']:.4f} to {predicted['obs_ci_upper']:.4f}")
+                    st.dataframe(pd.DataFrame([prediction_values]),use_container_width=True,hide_index=True)
             else:
                 if clean[target].nunique()!=2: st.warning("Choose a binary outcome with exactly two classes.")
                 else:
-                    X=pd.get_dummies(clean[predictors],drop_first=True,dtype=float); y=clean[target]
+                    X=encode_predictors(clean,predictors,references,categorical_terms,category_levels); y=clean[target]
                     strat=y if y.value_counts().min()>=2 else None
                     if len(y)>5:
                         split_controls=st.columns(2)
@@ -470,8 +615,8 @@ elif page=="Regression":
                             fpr,tpr,_=roc_curve((yte==positive_class).astype(int),test_probability)
                             auc_value=roc_auc_score((yte==positive_class).astype(int),test_probability)
                             roc_frame=pd.DataFrame({"False positive rate":fpr,"True positive rate":tpr})
-                            roc_fig=px.line(roc_frame,x="False positive rate",y="True positive rate",template="plotly_white",title=f"ROC curve for positive class {positive_class} (test set)",color_discrete_sequence=["#237c58"])
-                            roc_fig.add_shape(type="line",x0=0,y0=0,x1=1,y1=1,line={"dash":"dash","color":"#98a59d"})
+                            roc_fig=px.line(roc_frame,x="False positive rate",y="True positive rate",template="data_lab",title=f"ROC curve for positive class {positive_class} (test set)",color_discrete_sequence=CHART_COLORS)
+                            roc_fig.add_shape(type="line",x0=0,y0=0,x1=1,y1=1,line={"dash":"dash","color":PALETTE["mauve"]})
                             roc_column,auc_column=st.columns([3,1])
                             roc_column.plotly_chart(roc_fig,use_container_width=True)
                             auc_column.metric("Test AUC",f"{auc_value:.4f}")
