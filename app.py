@@ -13,7 +13,10 @@ import pandas as pd
 import plotly.express as px
 import plotly.io as pio
 import streamlit as st
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv=None
 from scipy.stats import chi2_contingency, kruskal, pearsonr, spearmanr
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
@@ -34,7 +37,8 @@ plotly_theme.layout.update(paper_bgcolor=PALETTE["paper"],plot_bgcolor=PALETTE["
 pio.templates["data_lab"]=plotly_theme
 pio.templates.default="data_lab"
 
-load_dotenv(dotenv_path=Path(__file__).parent/".env",override=False)
+if load_dotenv is not None:
+    load_dotenv(dotenv_path=Path(__file__).parent/".env",override=False)
 
 st.set_page_config(page_title="Data Lab", page_icon="◈", layout="wide", initial_sidebar_state="expanded")
 st.markdown("""
