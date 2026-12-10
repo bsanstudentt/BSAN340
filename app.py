@@ -239,7 +239,7 @@ if page=="Overview":
             - Which words and phrases appear most often in customer reviews? Use text analysis and compare the patterns with ratings.
             """)
     st.markdown('<div class="panel-title">Clean and prepare data</div><div class="panel-note">Create analysis-ready copies while preserving the original columns. Review suggested unit conversions before applying them.</div><br>',unsafe_allow_html=True)
-    scale_tab,group_tab=st.tabs(["Scale numeric units","Group category levels"])
+    scale_tab,group_tab,binary_tab=st.tabs(["Scale numeric units","Group category levels","Label binary 0/1 fields"])
     with scale_tab:
         numeric_source=source.select_dtypes(include=np.number).columns.tolist()
         if not numeric_source:
@@ -290,6 +290,34 @@ if page=="Overview":
                 active=st.session_state.get("active_columns",source.columns.tolist())
                 st.session_state.active_columns=list(dict.fromkeys(active+[group_output]))
                 st.success(f"Created {group_output} with {len(merge_levels)} levels combined as {new_level.strip()}.")
+                source=updated
+    with binary_tab:
+        binary_source=[]
+        for column in source.columns:
+            values=source[column].dropna()
+            numeric_values=pd.to_numeric(values,errors="coerce")
+            if not values.empty and numeric_values.notna().all() and set(numeric_values.unique())=={0,1}:
+                binary_source.append(column)
+        if not binary_source:
+            st.info("No fields containing both 0 and 1 values are available to label.")
+        else:
+            default_binary=binary_source.index("churned") if "churned" in binary_source else 0
+            binary_col=st.selectbox("Binary 0/1 variable",binary_source,index=default_binary,key="binary_label_source")
+            label_col=unique_derived_name(f"{binary_col}_label",source.columns.tolist(),st.session_state.get("created_columns",[]))
+            label_controls=st.columns(2)
+            zero_label=label_controls[0].text_input("Label for 0",value="No",key=f"binary_zero_label_{binary_col}").strip()
+            one_label=label_controls[1].text_input("Label for 1",value="Yes",key=f"binary_one_label_{binary_col}").strip()
+            st.caption(f"Creates {label_col}: 0 → {zero_label or '…'}, 1 → {one_label or '…'}. The original numeric field remains available for modeling.")
+            invalid_labels=not zero_label or not one_label or zero_label.casefold()==one_label.casefold()
+            if st.button("Create labeled category",key="create_binary_label",type="primary",disabled=invalid_labels):
+                updated=source.copy()
+                numeric_values=pd.to_numeric(updated[binary_col],errors="coerce")
+                updated[label_col]=pd.Categorical(numeric_values.map({0:zero_label,1:one_label}),categories=[zero_label,one_label])
+                st.session_state.source_data=updated
+                st.session_state.created_columns=list(dict.fromkeys(st.session_state.get("created_columns",[])+[label_col]))
+                active=st.session_state.get("active_columns",source.columns.tolist())
+                st.session_state.active_columns=list(dict.fromkeys(active+[label_col]))
+                st.success(f"Created {label_col}. Use it for categorical comparisons in Explore or as a category in Visualize; {binary_col} remains numeric for logistic regression.")
                 source=updated
     created_columns=[column for column in st.session_state.get("created_columns",[]) if column in source.columns]
     if created_columns:
@@ -384,8 +412,7 @@ elif page=="Explore":
                                 st.info("A chi-square test needs at least two observed categories in each variable.")
                             else:
                                 chi2,p_value,dof,expected=chi2_contingency(counts)
-                                cramers_v=np.sqrt(chi2/(counts.to_numpy().sum()*min(counts.shape[0]-1,counts.shape[1]-1)))
-                                a,b,c,d=st.columns(4); a.metric("Chi-square",f"{chi2:.3f}"); b.metric("Degrees of freedom",int(dof)); c.metric("p-value",f"{p_value:.4g}"); d.metric("Cramér's V",f"{cramers_v:.3f}")
+                                a,b,c=st.columns(3); a.metric("Chi-square",f"{chi2:.3f}"); b.metric("Degrees of freedom",int(dof)); c.metric("p-value",f"{p_value:.4g}")
                                 st.caption(f"Complete pairs: {len(pair):,}. Expected cell count below 5 in {(expected<5).sum():,} of {expected.size:,} cells.")
                             if chart_style=="Filled (row percentages)":
                                 plot_table=counts.div(counts.sum(axis=1),axis=0).mul(100)
