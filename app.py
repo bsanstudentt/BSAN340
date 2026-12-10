@@ -781,7 +781,7 @@ elif page=="Regression":
                         if is_categorical:
                             levels=category_levels.get(column,sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value)))
                             default_level=references.get(column,levels[0])
-                        prediction_values[column]=control.selectbox(column,levels,index=levels.index(default_level),format_func=str,key=f"regression_prediction_{column}")
+                            prediction_values[column]=control.selectbox(column,levels,index=levels.index(default_level),format_func=str,key=f"regression_prediction_{column}")
                         else:
                             numeric_values=pd.to_numeric(clean[column],errors="coerce")
                             numeric_values=numeric_values[np.isfinite(numeric_values)]
