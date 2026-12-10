@@ -115,6 +115,17 @@ def get_data():
             data.loc[:,numeric]=data[numeric].fillna(values)
     return data
 
+def is_text_column(series):
+    """Recognize text columns across pandas object, string, and categorical dtypes."""
+    if (
+        pd.api.types.is_numeric_dtype(series)
+        or pd.api.types.is_bool_dtype(series)
+        or pd.api.types.is_datetime64_any_dtype(series)
+    ):
+        return False
+    sample=series.dropna().head(100)
+    return not sample.empty and any(isinstance(value,str) for value in sample)
+
 def encode_predictors(frame, predictors, references=None, categorical_terms=None, category_levels=None):
     """One-hot encode categorical predictors, honoring a chosen reference level."""
     references=references or {}
@@ -476,8 +487,18 @@ elif page=="Visualize":
         categorical_summary=pd.DataFrame({"Type":df[cats].dtypes.astype(str),"Count":df[cats].count(),"Missing":df[cats].isna().sum(),"Unique":df[cats].nunique(),"Most common":df[cats].apply(lambda s:s.mode().iloc[0] if not s.mode().empty else ""),"Frequency":df[cats].apply(lambda s:int(s.value_counts().iloc[0]) if not s.value_counts().empty else 0)})
         st.dataframe(categorical_summary,use_container_width=True)
 elif page=="Text analysis":
-    text_cols=[c for c in df.columns if df[c].dtype=='object']
-    if not text_cols: st.info("Upload a dataset with a text column to get started.")
+    text_cols=[c for c in df.columns if is_text_column(df[c])]
+    if not text_cols:
+        source_text_cols=[c for c in st.session_state.source_data.columns if is_text_column(st.session_state.source_data[c])]
+        inactive_text_cols=[c for c in source_text_cols if c not in df.columns]
+        if inactive_text_cols:
+            st.info("Text fields are available in the loaded dataset but are not active. Add one in Overview, or use the button below.")
+            if st.button("Add text fields to active variables"):
+                active=st.session_state.get("active_columns",[])
+                st.session_state.active_columns=list(dict.fromkeys(active+inactive_text_cols))
+                st.rerun()
+        else:
+            st.info("Upload a dataset with a text column to get started.")
     else:
         col=st.selectbox("Text column",text_cols); texts=df[col].dropna().astype(str); st.caption(f"Analyzing {len(texts):,} non-empty entries")
         t1,t2,t3,t4=st.tabs(["Sentiment","Common phrases","Text quality","Text preview"])
@@ -557,7 +578,8 @@ elif page=="Regression":
     if (is_linear and len(num)<2) or (mode.startswith("Logistic") and not binary_targets): st.info("Choose a numeric outcome for linear regression or a two-class outcome for logistic regression.")
     else:
         target=st.selectbox("Outcome variable",target_options)
-        predictor_options=[c for c in df.columns if c!=target and c not in [x for x in df.columns if df[x].dtype=='object' and df[x].nunique()>30]]
+        high_cardinality_text=[x for x in df.columns if is_text_column(df[x]) and df[x].nunique()>30]
+        predictor_options=[c for c in df.columns if c!=target and c not in high_cardinality_text]
         default_predictors=predictor_options if mode=="OLS variable selection" else [c for c in num if c!=target][:min(2,len(num)-1)]
         predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors)
         if predictors:
