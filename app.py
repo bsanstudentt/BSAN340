@@ -69,6 +69,96 @@ code{font-family:'DM Mono'}
 </style>
 """, unsafe_allow_html=True)
 
+WORKSPACE_SECTIONS=["Overview","Explore","Visualize","Text analysis","Clustering","Regression"]
+SECTION_KEY_PREFIXES={
+    "Overview":("overview_","clean_","binary_","quality_"),
+    "Explore":("explore_",),
+    "Visualize":("visualize_",),
+    "Text analysis":("text_analysis_",),
+    "Clustering":("clustering_",),
+    "Regression":("regression_",),
+}
+OVERVIEW_WIDGET_KEYS=("active_columns","missing_action")
+DATA_CONTEXT_KEYS=("workspace_active_columns","workspace_missing_action")
+
+def is_section_control_key(key):
+    return key in OVERVIEW_WIDGET_KEYS or key in DATA_CONTEXT_KEYS or any(
+        key.startswith(prefix)
+        for prefixes in SECTION_KEY_PREFIXES.values()
+        for prefix in prefixes
+    )
+
+def is_page_widget_key(section,key):
+    return (section=="Overview" and key in OVERVIEW_WIDGET_KEYS) or any(
+        key.startswith(prefix) for prefix in SECTION_KEY_PREFIXES[section]
+    )
+
+def section_control_keys(section):
+    return [
+        key for key in st.session_state.keys()
+        if key in DATA_CONTEXT_KEYS or is_page_widget_key(section,key)
+    ]
+
+def save_section_controls(section):
+    values={key:copy.deepcopy(st.session_state[key]) for key in section_control_keys(section)}
+    values["workspace_active_columns"]=copy.deepcopy(st.session_state.get("workspace_active_columns",[]))
+    values["workspace_missing_action"]=st.session_state.get("workspace_missing_action","Keep missing values")
+    saves=st.session_state.get("workspace_section_saves",{}).copy()
+    saves[section]={
+        "data_signature":st.session_state.get("data_signature"),
+        "values":values,
+    }
+    st.session_state.workspace_section_saves=saves
+
+def apply_section_controls(section):
+    saves=st.session_state.get("workspace_section_saves",{})
+    pending=st.session_state.get("workspace_pending_reset")
+    if pending==section:
+        for key in list(st.session_state.keys()):
+            if is_page_widget_key(section,key):
+                st.session_state.pop(key,None)
+        saves.pop(section,None)
+        st.session_state.workspace_section_saves=saves
+        if section=="Overview" and "source_data" in st.session_state:
+            st.session_state.active_columns=st.session_state.source_data.columns.tolist()
+            st.session_state.missing_action="Keep missing values"
+            st.session_state.workspace_active_columns=st.session_state.source_data.columns.tolist()
+            st.session_state.workspace_missing_action="Keep missing values"
+        st.session_state.workspace_pending_reset=None
+        st.session_state.workspace_notice=(section,"reset")
+        st.session_state.workspace_active_page=section
+        return
+
+    if st.session_state.get("workspace_active_page")!=section:
+        saved=saves.get(section)
+        if saved and saved.get("data_signature")==st.session_state.get("data_signature"):
+            values=saved.get("values",{})
+            for key,value in values.items():
+                if key in ("active_columns","workspace_active_columns") and "source_data" in st.session_state:
+                    value=[column for column in value if column in st.session_state.source_data.columns]
+                if key=="active_columns":
+                    st.session_state.workspace_active_columns=copy.deepcopy(value)
+                    if section=="Overview":
+                        st.session_state.active_columns=copy.deepcopy(value)
+                elif key=="missing_action":
+                    st.session_state.workspace_missing_action=value
+                    if section=="Overview":
+                        st.session_state.missing_action=value
+                else:
+                    st.session_state[key]=copy.deepcopy(value)
+        elif saved:
+            saves.pop(section,None)
+            st.session_state.workspace_section_saves=saves
+        elif section=="Overview":
+            if "workspace_active_columns" in st.session_state:
+                st.session_state.active_columns=copy.deepcopy(st.session_state.workspace_active_columns)
+            if "workspace_missing_action" in st.session_state:
+                st.session_state.missing_action=st.session_state.workspace_missing_action
+        st.session_state.workspace_active_page=section
+
+if "workspace_section_saves" not in st.session_state:
+    st.session_state.workspace_section_saves={}
+
 @st.cache_data
 def demo_data():
     app_dir=Path(__file__).parent
@@ -85,10 +175,16 @@ def demo_data():
     )
 
 def replace_source_data(frame, signature):
+    st.session_state.workspace_section_saves={}
+    for key in list(st.session_state.keys()):
+        if is_section_control_key(key):
+            st.session_state.pop(key,None)
     st.session_state.source_data=frame.copy()
     st.session_state.data_signature=signature
     st.session_state.active_columns=frame.columns.tolist()
     st.session_state.missing_action="Keep missing values"
+    st.session_state.workspace_active_columns=frame.columns.tolist()
+    st.session_state.workspace_missing_action="Keep missing values"
     st.session_state.created_columns=[]
 
 def unique_derived_name(base_name, existing_columns, created_columns):
@@ -103,9 +199,9 @@ def get_data():
     if "source_data" not in st.session_state:
         replace_source_data(demo_data(), "sample")
     source=st.session_state.source_data
-    selected=[column for column in st.session_state.get("active_columns",source.columns.tolist()) if column in source.columns]
+    selected=[column for column in st.session_state.get("workspace_active_columns",source.columns.tolist()) if column in source.columns]
     data=source.loc[:,selected].copy()
-    action=st.session_state.get("missing_action","Keep missing values")
+    action=st.session_state.get("workspace_missing_action","Keep missing values")
     if action=="Drop rows with empty cells":
         data=data.dropna(axis=0,how="any")
     elif action in ("Fill numeric gaps with mean","Fill numeric gaps with median"):
@@ -191,7 +287,7 @@ def select_ols_terms(model_data, outcome, candidates, method, criterion, referen
 with st.sidebar:
     st.markdown('<div class="brand">◈ <span>data</span>lab</div>',unsafe_allow_html=True)
     st.markdown('<div class="eyebrow">WORKSPACE</div>',unsafe_allow_html=True)
-    page=st.radio("Navigate",["Overview","Explore","Visualize","Text analysis","Clustering","Regression","AI assistant"],label_visibility="collapsed")
+    page=st.radio("Navigate",["Overview","Explore","Visualize","Text analysis","Clustering","Regression","AI assistant"],label_visibility="collapsed",key="workspace_page")
     st.divider()
     st.markdown('<div class="eyebrow">YOUR DATA</div>',unsafe_allow_html=True)
     up=st.file_uploader("Upload CSV or Excel",type=["csv","xlsx","xls"],label_visibility="collapsed")
@@ -213,6 +309,8 @@ with st.sidebar:
         st.session_state.ignore_upload_signature=hashlib.sha256(up.getvalue()).hexdigest() if up else None
         st.session_state.upload_message="Loaded the sample dataset"
         st.rerun()
+    if page in WORKSPACE_SECTIONS:
+        apply_section_controls(page)
     df=get_data()
     st.caption(f"{len(df):,} rows · {len(df.columns)} columns")
     st.markdown("<br><div class='panel-note'>A flexible workspace for exploring data and building statistical models.</div>",unsafe_allow_html=True)
@@ -341,6 +439,8 @@ if page=="Overview":
     action_options=["Keep missing values","Drop rows with empty cells","Fill numeric gaps with mean","Fill numeric gaps with median"]
     current_action=st.session_state.get("missing_action","Keep missing values")
     st.selectbox("Missing data treatment",action_options,index=action_options.index(current_action) if current_action in action_options else 0,key="missing_action",help="Dropping removes rows with a blank in any active variable. Mean and median fill only active numeric columns; blank categorical cells are retained.")
+    st.session_state.workspace_active_columns=copy.deepcopy(st.session_state.active_columns)
+    st.session_state.workspace_missing_action=st.session_state.missing_action
     df=get_data()
     num=df.select_dtypes(include=np.number).columns.tolist()
     cats=df.select_dtypes(exclude=np.number).columns.tolist()
@@ -370,7 +470,7 @@ elif page=="Explore":
     if not len(df.columns): st.info("Select active variables in Overview to begin exploring.")
     else:
         x=st.selectbox("Variable to analyze",df.columns.tolist(),key="explore_variable")
-        view=st.radio("Explore view",["Distribution","Relationships","Summary"],horizontal=True)
+        view=st.radio("Explore view",["Distribution","Relationships","Summary"],horizontal=True,key="explore_view")
         st.markdown("#### Results")
         if view=="Distribution":
             if pd.api.types.is_numeric_dtype(df[x]):
@@ -395,7 +495,7 @@ elif page=="Explore":
                         if len(pair)<3 or pair[x].nunique()<2 or pair[y].nunique()<2:
                             st.info("At least three complete, non-constant pairs are needed for a correlation and scatter plot.")
                         else:
-                            method=st.selectbox("Correlation measure",["Pearson","Spearman"],key=f"corr_method_{pair_number}_{x}_{y}")
+                            method=st.selectbox("Correlation measure",["Pearson","Spearman"],key=f"explore_corr_method_{pair_number}_{x}_{y}")
                             statistic,p_value=(pearsonr(pair[x],pair[y]) if method=="Pearson" else spearmanr(pair[x],pair[y]))
                             a,b,c=st.columns(3); a.metric(method+" correlation",f"{statistic:.3f}"); b.metric("p-value",f"{p_value:.4g}"); c.metric("Complete pairs",f"{len(pair):,}")
                             fig=px.scatter(pair,x=x,y=y,trendline="ols",template="data_lab",color_discrete_sequence=CHART_COLORS,title=f"{y} vs. {x} with OLS trend line")
@@ -430,7 +530,7 @@ elif page=="Explore":
                         if pair.empty:
                             st.info("No complete pairs are available for this comparison.")
                         else:
-                            graph=st.selectbox("Numeric-by-category graph",["Box plot","Violin plot","Box plot with points"],key=f"num_cat_graph_{pair_number}_{x}_{y}")
+                            graph=st.selectbox("Numeric-by-category graph",["Box plot","Violin plot","Box plot with points"],key=f"explore_num_cat_graph_{pair_number}_{x}_{y}")
                             if graph=="Violin plot":
                                 fig=px.violin(pair,x=category_col,y=numeric_col,color=category_col,box=True,points="outliers",template="data_lab",title=f"{numeric_col} by {category_col}")
                             else:
@@ -462,7 +562,7 @@ elif page=="Explore":
 elif page=="Visualize":
     st.markdown('<div class="panel-title">Chart builder</div><div class="panel-note">Choose a chart or let the app suggest a useful starting point from your columns.</div><br>',unsafe_allow_html=True)
     chart_options=["Auto suggestion","Distribution · histogram","Compare · box plot","Relationship · scatter plot","Category · bar chart","Correlation · heatmap"]
-    chart=st.selectbox("Visualization",chart_options,label_visibility="collapsed")
+    chart=st.selectbox("Visualization",chart_options,label_visibility="collapsed",key="visualize_chart")
     if chart=="Auto suggestion":
         if len(num)>=2: chart="Relationship · scatter plot"
         elif len(num)==1: chart="Distribution · histogram"
@@ -472,9 +572,9 @@ elif page=="Visualize":
     if chart in ["Distribution · histogram","Compare · box plot"]:
         if not num: st.info("Add a numeric column to make a distribution chart.")
         else:
-            x=st.selectbox("Numeric variable",num)
+            x=st.selectbox("Numeric variable",num,key="visualize_hist_variable")
             group_options=["None"]+cats
-            group=st.selectbox("Split by category (optional)",group_options)
+            group=st.selectbox("Split by category (optional)",group_options,key="visualize_hist_group")
             if chart.startswith("Distribution"):
                 fig=px.histogram(df,x=x,color=group if group!="None" else None,marginal="box",template="data_lab",color_discrete_sequence=CHART_COLORS)
             else:
@@ -483,13 +583,13 @@ elif page=="Visualize":
     elif chart=="Relationship · scatter plot":
         if len(num)<2: st.info("Choose at least two numeric columns to visualize a relationship.")
         else:
-            x=st.selectbox("X axis",num); y=st.selectbox("Y axis",[v for v in num if v!=x]); color=st.selectbox("Color by (optional)",["None"]+cats)
-            fitline=st.checkbox("Add linear trend line",value=True)
+            x=st.selectbox("X axis",num,key="visualize_scatter_x"); y=st.selectbox("Y axis",[v for v in num if v!=x],key="visualize_scatter_y"); color=st.selectbox("Color by (optional)",["None"]+cats,key="visualize_scatter_color")
+            fitline=st.checkbox("Add linear trend line",value=True,key="visualize_fitline")
             st.plotly_chart(px.scatter(df,x=x,y=y,color=color if color!="None" else None,trendline="ols" if fitline else None,template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
     elif chart=="Category · bar chart":
         if not cats: st.info("Add a categorical column to make a frequency chart.")
         else:
-            category=st.selectbox("Category",cats); metric=st.selectbox("Measure",["Count"]+num)
+            category=st.selectbox("Category",cats,key="visualize_category"); metric=st.selectbox("Measure",["Count"]+num,key="visualize_measure")
             if metric=="Count": summary=df[category].fillna("(missing)").value_counts().head(30).rename_axis(category).reset_index(name="Count")
             else: summary=df.groupby(category,dropna=False)[metric].mean().sort_values(ascending=False).head(30).rename("Mean").reset_index()
             value="Count" if metric=="Count" else "Mean"
@@ -498,7 +598,7 @@ elif page=="Visualize":
     elif chart=="Correlation · heatmap":
         if len(num)<2: st.info("Add at least two numeric variables to calculate correlations.")
         else:
-            method=st.selectbox("Correlation method",["pearson","spearman","kendall"])
+            method=st.selectbox("Correlation method",["pearson","spearman","kendall"],key="visualize_corr_method")
             corr=df[num].corr(method=method)
             st.plotly_chart(px.imshow(corr,text_auto=".2f",zmin=-1,zmax=1,color_continuous_scale=CORRELATION_SCALE,aspect="auto",template="data_lab",labels={"color":"Correlation"}),use_container_width=True)
             st.dataframe(corr.style.format("{:.3f}"),use_container_width=True)
@@ -527,7 +627,7 @@ elif page=="Text analysis":
         else:
             st.info("Upload a dataset with a text column to get started.")
     else:
-        col=st.selectbox("Text column",text_cols); texts=df[col].dropna().astype(str); st.caption(f"Analyzing {len(texts):,} non-empty entries")
+        col=st.selectbox("Text column",text_cols,key="text_analysis_column"); texts=df[col].dropna().astype(str); st.caption(f"Analyzing {len(texts):,} non-empty entries")
         t1,t2,t3,t4=st.tabs(["Sentiment","Common phrases","Text quality","Text preview"])
         with t1:
             try:
@@ -540,7 +640,7 @@ elif page=="Text analysis":
                 st.dataframe(pd.DataFrame({"Text":texts,"VADER score":scores,"Sentiment":label}).head(25),use_container_width=True,hide_index=True)
                 rating_candidates=[c for c in num if c!=col and df[c].nunique(dropna=True)>=2]
                 if rating_candidates:
-                    rating_col=st.selectbox("Optional numeric rating or score to compare with sentiment",rating_candidates,key="text_rating_column")
+                    rating_col=st.selectbox("Optional numeric rating or score to compare with sentiment",rating_candidates,key="text_analysis_rating")
                     sentiment_pairs=pd.DataFrame({"Sentiment":scores,rating_col:df.loc[texts.index,rating_col]}).dropna()
                     if len(sentiment_pairs)>=3 and sentiment_pairs[rating_col].nunique()>1:
                         rho,pval=spearmanr(sentiment_pairs[rating_col],sentiment_pairs["Sentiment"])
@@ -554,7 +654,7 @@ elif page=="Text analysis":
                         if not disagreements.empty: st.markdown("**Rating and sentiment disagreements**"); st.dataframe(disagreements[[rating_col,"Sentiment","Review"]].head(30),use_container_width=True,hide_index=True)
             except ImportError: st.warning("Install vaderSentiment to enable VADER scoring.")
         with t2:
-            ngram=st.select_slider("Phrase length",options=[1,2,3],value=2,format_func=lambda n:{1:"Words",2:"2-word phrases",3:"3-word phrases"}[n])
+            ngram=st.select_slider("Phrase length",options=[1,2,3],value=2,format_func=lambda n:{1:"Words",2:"2-word phrases",3:"3-word phrases"}[n],key="text_analysis_ngram")
             try:
                 vec=CountVectorizer(stop_words="english",ngram_range=(ngram,ngram),max_features=20)
                 mat=vec.fit_transform(texts); freq=np.asarray(mat.sum(axis=0)).ravel(); words=vec.get_feature_names_out(); pairs=sorted(zip(words,freq),key=lambda z:-z[1])[:15]
@@ -571,8 +671,8 @@ elif page=="Text analysis":
 elif page=="Clustering":
     if len(num)<2: st.info("K-means needs at least two numeric variables.")
     else:
-        features=st.multiselect("Variables for clustering",num,default=num[:min(3,len(num))]); k=st.slider("Number of clusters (k)",2,10,3)
-        show_elbow=st.checkbox("Show elbow diagnostics for choosing k",value=True)
+        features=st.multiselect("Variables for clustering",num,default=num[:min(3,len(num))],key="clustering_features"); k=st.slider("Number of clusters (k)",2,10,3,key="clustering_k")
+        show_elbow=st.checkbox("Show elbow diagnostics for choosing k",value=True,key="clustering_show_elbow")
         if len(features)<2: st.info("Choose at least two variables.")
         else:
             arr=SimpleImputer(strategy="median").fit_transform(df[features]); scale=StandardScaler(); X=scale.fit_transform(arr)
@@ -598,22 +698,22 @@ elif page=="Clustering":
                 st.download_button("Download clustered data",result.to_csv(index=False),"clustered_data.csv","text/csv")
             else: st.warning("Choose fewer clusters than rows.")
 elif page=="Regression":
-    mode=st.radio("Model type",["Linear regression (OLS)","OLS variable selection","Logistic regression"],horizontal=True)
+    mode=st.radio("Model type",["Linear regression (OLS)","OLS variable selection","Logistic regression"],horizontal=True,key="regression_mode")
     binary_targets=[c for c in df.columns if df[c].nunique(dropna=True)==2]
     is_linear=mode.startswith("Linear") or mode=="OLS variable selection"
     target_options=num if is_linear else binary_targets
     if (is_linear and len(num)<2) or (mode.startswith("Logistic") and not binary_targets): st.info("Choose a numeric outcome for linear regression or a two-class outcome for logistic regression.")
     else:
-        target=st.selectbox("Outcome variable",target_options)
+        target=st.selectbox("Outcome variable",target_options,key=f"regression_target_{mode}")
         high_cardinality_text=[x for x in df.columns if is_text_column(df[x]) and df[x].nunique()>30]
         predictor_options=[c for c in df.columns if c!=target and c not in high_cardinality_text]
         default_predictors=predictor_options if mode=="OLS variable selection" else [c for c in num if c!=target][:min(2,len(num)-1)]
-        predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors)
+        predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors,key=f"regression_predictors_{mode}_{target}")
         if predictors:
             clean=df[[target]+predictors].dropna()
             references={}
             low_card_numeric=[column for column in predictors if pd.api.types.is_numeric_dtype(clean[column]) and 1<clean[column].nunique()<=20]
-            categorical_terms=st.multiselect("Treat numeric predictors as categories (optional)",low_card_numeric,key=f"categorical_numeric_{mode}",help="Use this for coded groups such as 1/2/3. These predictors will be one-hot encoded instead of treated as continuous numbers.")
+            categorical_terms=st.multiselect("Treat numeric predictors as categories (optional)",low_card_numeric,key=f"regression_categorical_numeric_{mode}",help="Use this for coded groups such as 1/2/3. These predictors will be one-hot encoded instead of treated as continuous numbers.")
             categorical_predictors=[column for column in predictors if not pd.api.types.is_numeric_dtype(clean[column]) and clean[column].nunique()>1]+categorical_terms
             category_levels={column:sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value)) for column in categorical_predictors}
             if categorical_predictors:
@@ -621,11 +721,11 @@ elif page=="Regression":
                     st.caption("Choose the reference category for each categorical predictor. Coefficients for its other levels are interpreted relative to this category.")
                     for column in categorical_predictors:
                         levels=sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value))
-                        references[column]=st.selectbox(f"Reference category for {column}",levels,index=0,key=f"reference_{column}_{mode}")
+                        references[column]=st.selectbox(f"Reference category for {column}",levels,index=0,key=f"regression_reference_{column}_{mode}")
             if mode=="OLS variable selection":
                 selector_controls=st.columns(2)
-                method=selector_controls[0].selectbox("Selection process",["Forward","Backward","Stepwise"],help="Stepwise selection can add and remove terms at each iteration.")
-                criterion=selector_controls[1].selectbox("Selection criterion",["AIC","BIC"],help="The procedure adds or removes a whole predictor term when it improves the selected information criterion.")
+                method=selector_controls[0].selectbox("Selection process",["Forward","Backward","Stepwise"],help="Stepwise selection can add and remove terms at each iteration.",key="regression_selection_method")
+                criterion=selector_controls[1].selectbox("Selection criterion",["AIC","BIC"],help="The procedure adds or removes a whole predictor term when it improves the selected information criterion.",key="regression_selection_criterion")
                 candidate_design=encode_predictors(clean,predictors,references,categorical_terms,category_levels)
                 candidate_design=sm.add_constant(candidate_design,has_constant="add")
                 st.caption(f"Selection uses {len(clean):,} complete cases for every candidate model so the AIC/BIC scores are comparable.")
@@ -645,11 +745,11 @@ elif page=="Regression":
                 fit=sm.OLS(y,X).fit(); r2=fit.rsquared; adj=fit.rsquared_adj
                 st.markdown("#### Optional holdout evaluation")
                 st.caption("Estimate out-of-sample prediction quality by fitting on a training subset and scoring untouched test rows.")
-                eval_on=st.checkbox("Evaluate on a test sample",value=False,key="ols_holdout_toggle")
+                eval_on=st.checkbox("Evaluate on a test sample",value=False,key="regression_ols_holdout")
                 if eval_on and len(clean)>=10:
                     split_cols=st.columns(2)
-                    holdout_fraction=split_cols[0].slider("Test sample (%)",10,40,20,key="ols_test_fraction")/100
-                    holdout_seed=int(split_cols[1].number_input("Split random seed",min_value=0,max_value=100000,value=340,step=1,key="ols_test_seed"))
+                    holdout_fraction=split_cols[0].slider("Test sample (%)",10,40,20,key="regression_ols_test_fraction")/100
+                    holdout_seed=int(split_cols[1].number_input("Split random seed",min_value=0,max_value=100000,value=340,step=1,key="regression_ols_test_seed"))
                     train_index,test_index=train_test_split(clean.index,test_size=holdout_fraction,random_state=holdout_seed)
                     holdout_fit=sm.OLS(y.loc[train_index],X.loc[train_index]).fit()
                     holdout_pred=holdout_fit.predict(X.loc[test_index]); holdout_actual=y.loc[test_index]
@@ -681,13 +781,13 @@ elif page=="Regression":
                         if is_categorical:
                             levels=category_levels.get(column,sorted(clean[column].dropna().unique().tolist(),key=lambda value:str(value)))
                             default_level=references.get(column,levels[0])
-                            prediction_values[column]=control.selectbox(column,levels,index=levels.index(default_level),format_func=str)
+                        prediction_values[column]=control.selectbox(column,levels,index=levels.index(default_level),format_func=str,key=f"regression_prediction_{column}")
                         else:
                             numeric_values=pd.to_numeric(clean[column],errors="coerce")
                             numeric_values=numeric_values[np.isfinite(numeric_values)]
                             default_value=float(numeric_values.median()) if len(numeric_values) else 0.0
                             step=max(abs(default_value)*0.01,0.01)
-                            prediction_values[column]=control.number_input(column,value=default_value,step=step,format="%.6g")
+                            prediction_values[column]=control.number_input(column,value=default_value,step=step,format="%.6g",key=f"regression_prediction_{column}")
                     calculate_prediction=st.form_submit_button("Calculate predicted outcome",type="primary")
                 if calculate_prediction:
                     prediction_row=pd.DataFrame([prediction_values])
@@ -706,8 +806,8 @@ elif page=="Regression":
                     strat=y if y.value_counts().min()>=2 else None
                     if len(y)>5:
                         split_controls=st.columns(2)
-                        test_fraction=split_controls[0].slider("Test sample (%)",10,40,20,help="The model is trained only on the training portion. Metrics and ROC use held-out test rows.")/100
-                        seed=int(split_controls[1].number_input("Random seed",min_value=0,max_value=100000,value=340,step=1))
+                        test_fraction=split_controls[0].slider("Test sample (%)",10,40,20,help="The model is trained only on the training portion. Metrics and ROC use held-out test rows.",key="regression_logit_test_fraction")/100
+                        seed=int(split_controls[1].number_input("Random seed",min_value=0,max_value=100000,value=340,step=1,key="regression_logit_seed"))
                         Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=test_fraction,random_state=seed,stratify=strat)
                         if ytr.nunique()!=2 or yte.nunique()!=2:
                             st.warning("The split needs both outcome classes in training and testing. Increase the data size or change the test percentage.")
@@ -715,16 +815,16 @@ elif page=="Regression":
                             scaler=StandardScaler(); Xtr=scaler.fit_transform(Xtr); Xte=scaler.transform(Xte)
                             model=LogisticRegression(max_iter=1000).fit(Xtr,ytr)
                             class_values=model.classes_.tolist()
-                            positive_class=st.selectbox("Positive class",class_values,index=1,format_func=str,help="This is the class evaluated by sensitivity, false-positive rate, and ROC/AUC.")
+                            positive_class=st.selectbox("Positive class",class_values,index=1,format_func=str,help="This is the class evaluated by sensitivity, false-positive rate, and ROC/AUC.",key=f"regression_positive_class_{target}")
                             negative_class=next(value for value in class_values if value!=positive_class)
                             probability_index=class_values.index(positive_class)
                             test_probability=model.predict_proba(Xte)[:,probability_index]
-                            cutoff_mode=st.radio("Classification threshold",["0.50","Training positive-class share","Custom"],horizontal=True)
+                            cutoff_mode=st.radio("Classification threshold",["0.50","Training positive-class share","Custom"],horizontal=True,key="regression_cutoff_mode")
                             if cutoff_mode=="Training positive-class share": cutoff=float((ytr==positive_class).mean())
-                            elif cutoff_mode=="Custom": cutoff=st.slider("Probability cutoff",0.01,0.99,0.50,0.01)
+                            elif cutoff_mode=="Custom": cutoff=st.slider("Probability cutoff",0.01,0.99,0.50,0.01,key="regression_custom_cutoff")
                             else: cutoff=0.50
-                            fp_cost=st.number_input("Cost per false positive",min_value=0.0,value=1.0,step=1.0)
-                            fn_cost=st.number_input("Cost per false negative",min_value=0.0,value=5.0,step=1.0)
+                            fp_cost=st.number_input("Cost per false positive",min_value=0.0,value=1.0,step=1.0,key="regression_false_positive_cost")
+                            fn_cost=st.number_input("Cost per false negative",min_value=0.0,value=5.0,step=1.0,key="regression_false_negative_cost")
                             pred=np.where(test_probability>=cutoff,positive_class,negative_class)
                             cm=confusion_matrix(yte,pred,labels=[negative_class,positive_class])
                             tn,fp,fn,tp=cm.ravel()
@@ -776,3 +876,23 @@ elif page=="AI assistant":
                 st.markdown(answer.output_text)
             except Exception as e: st.error(f"Could not reach the assistant: {e}")
     st.markdown("#### Dataset context"); st.caption(f"{len(df):,} rows · {len(df.columns)} columns · Fields: {', '.join(df.columns)}")
+
+if page in WORKSPACE_SECTIONS:
+    st.divider()
+    save_col,reset_col,note_col=st.columns([1,1,2])
+    section_slug=re.sub(r"[^a-z0-9]+","_",page.lower()).strip("_")
+    if save_col.button("Save this section",key=f"workspace_save_{section_slug}",type="primary",help="Save this section's selections for this browser session."):
+        save_section_controls(page)
+        st.session_state.workspace_notice=(page,"saved")
+    if reset_col.button("Reset this section",key=f"workspace_reset_{section_slug}",help="Clear this section's saved selections and return its controls to defaults. Other sections are kept."):
+        st.session_state.workspace_pending_reset=page
+        st.rerun()
+    notice=st.session_state.get("workspace_notice")
+    if notice and notice[0]==page:
+        if notice[1]=="saved": st.success(f"{page} selections saved for this session.")
+        else: st.info(f"{page} selections reset. Saved settings in other sections are unchanged.")
+        st.session_state.workspace_notice=None
+    elif page in st.session_state.get("workspace_section_saves",{}):
+        note_col.caption("This section has saved settings for the current dataset. Its output is recalculated from those settings when you return.")
+    else:
+        note_col.caption("Save selections for this section only. Settings are kept for this browser session; outputs recalculate when you return.")
