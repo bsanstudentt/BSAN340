@@ -71,10 +71,18 @@ code{font-family:'DM Mono'}
 
 @st.cache_data
 def demo_data():
-    example_path=Path(__file__).parent/"data"/"retail_customer_analytics.csv"
-    if not example_path.exists():
-        raise FileNotFoundError(f"The bundled example dataset is missing: {example_path}")
-    return pd.read_csv(example_path)
+    app_dir=Path(__file__).parent
+    example_paths=[
+        app_dir/"data"/"retail_customer_analytics.csv",
+        app_dir/"retail_customer_analytics.csv",
+    ]
+    for example_path in example_paths:
+        if example_path.is_file():
+            return pd.read_csv(example_path)
+    searched=", ".join(str(path) for path in example_paths)
+    raise FileNotFoundError(
+        "The bundled example dataset is missing. Looked in: " + searched
+    )
 
 def replace_source_data(frame, signature):
     st.session_state.source_data=frame.copy()
