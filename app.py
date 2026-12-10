@@ -71,16 +71,10 @@ code{font-family:'DM Mono'}
 
 @st.cache_data
 def demo_data():
-    example_path=Path(__file__).parent/"data"/"spotify_data_clean.csv"
-    if example_path.exists():
-        return pd.read_csv(example_path)
-    rng=np.random.default_rng(12); n=260
-    spend=rng.normal(48,17,n).clip(5,100); visits=rng.poisson(5,n)+1
-    segment=rng.choice(["Core","New","Returning"],n,p=[.42,.28,.30])
-    score=(12+1.18*spend+3.4*visits+np.where(segment=="Returning",12,0)+rng.normal(0,15,n)).clip(0)
-    churn=(rng.random(n)<(1/(1+np.exp(-(-2.5+.035*(55-spend)-.15*visits))))).astype(int)
-    comments=rng.choice(["Love how easy this is to use", "The support team was really helpful", "It works but setup was confusing", "Fast delivery and great quality", "Not worth the price, disappointed", "Super happy with my purchase", "Average experience, nothing special", "The app keeps crashing and support was slow"],n)
-    return pd.DataFrame({"customer_segment":segment,"marketing_spend":spend.round(1),"site_visits":visits,"satisfaction_score":score.round(1),"churned":churn,"customer_comment":comments})
+    example_path=Path(__file__).parent/"data"/"retail_customer_analytics.csv"
+    if not example_path.exists():
+        raise FileNotFoundError(f"The bundled example dataset is missing: {example_path}")
+    return pd.read_csv(example_path)
 
 def replace_source_data(frame, signature):
     st.session_state.source_data=frame.copy()
@@ -195,7 +189,7 @@ with st.sidebar:
         except Exception as e: st.error(f"Could not read file: {e}")
     else:
         st.session_state.ignore_upload_signature=None
-    if st.button("↻  Load Spotify sample dataset",use_container_width=True):
+    if st.button("↻  Load retail customer sample",use_container_width=True):
         replace_source_data(demo_data(),"sample")
         st.session_state.ignore_upload_signature=hashlib.sha256(up.getvalue()).hexdigest() if up else None
         st.session_state.upload_message="Loaded the sample dataset"
@@ -213,6 +207,18 @@ st.markdown('<div class="sub">Upload a dataset, explore patterns, and build inte
 
 if page=="Overview":
     source=st.session_state.source_data
+    if st.session_state.get("data_signature")=="sample":
+        with st.expander("Business questions to explore with this sample",expanded=False):
+            st.markdown("""
+            This is a **synthetic retail customer dataset** built for practicing the app's analyses. It is not real customer information.
+
+            - Which factors are associated with **12-month revenue**? Fit an OLS model, inspect diagnostics, evaluate a holdout sample, then enter a customer profile to get a prediction.
+            - Which customer or campaign attributes relate to **conversion** or **churn**? Use logistic regression, classification rates, the confusion matrix, ROC, and AUC.
+            - Do **satisfaction and review sentiment** agree? Compare VADER scores with review ratings and inspect outlying disagreements.
+            - How do **sales channel, campaign, product category, and region** relate to orders, revenue, or churn? Use grouped summaries, suitable plots, and chi-square tests for categorical pairs.
+            - Can customers be grouped by **income, tenure, sessions, spend, orders, and revenue**? Try K-means, compare the elbow chart and silhouette score, and review cluster profiles.
+            - Which words and phrases appear most often in customer reviews? Use text analysis and compare the patterns with ratings.
+            """)
     st.markdown('<div class="panel-title">Clean and prepare data</div><div class="panel-note">Create analysis-ready copies while preserving the original columns. Review suggested unit conversions before applying them.</div><br>',unsafe_allow_html=True)
     scale_tab,group_tab=st.tabs(["Scale numeric units","Group category levels"])
     with scale_tab:
@@ -308,6 +314,11 @@ if page=="Overview":
     st.markdown('<div class="panel-title">Data quality</div><div class="panel-note">Missing values and uniqueness by column</div>',unsafe_allow_html=True)
     quality=pd.DataFrame({"Column":df.columns,"Type":[str(x) for x in df.dtypes],"Missing":df.isna().sum().values,"Missing %":(df.isna().mean()*100).round(1).values,"Unique":df.nunique().values})
     st.dataframe(quality,use_container_width=True,hide_index=True)
+    duplicate_rows=int(df.duplicated().sum()) if len(df.columns) else 0
+    duplicate_id_col=st.selectbox("Optional identifier to check for duplicate values",["None"]+df.columns.tolist(),key="quality_identifier")
+    duplicate_ids=int(df[duplicate_id_col].duplicated().sum()) if duplicate_id_col!="None" else None
+    q1,q2=st.columns(2); q1.metric("Duplicate rows",f"{duplicate_rows:,}")
+    q2.metric("Duplicate identifier values",f"{duplicate_ids:,}" if duplicate_ids is not None else "Select an identifier")
 elif page=="Explore":
     if not len(df.columns): st.info("Select active variables in Overview to begin exploring.")
     else:
@@ -461,7 +472,7 @@ elif page=="Text analysis":
     if not text_cols: st.info("Upload a dataset with a text column to get started.")
     else:
         col=st.selectbox("Text column",text_cols); texts=df[col].dropna().astype(str); st.caption(f"Analyzing {len(texts):,} non-empty entries")
-        t1,t2,t3=st.tabs(["Sentiment","Common phrases","Text preview"])
+        t1,t2,t3,t4=st.tabs(["Sentiment","Common phrases","Text quality","Text preview"])
         with t1:
             try:
                 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
@@ -471,6 +482,20 @@ elif page=="Text analysis":
                 cc=st.columns(3); cc[0].metric("Positive",f"{(label=='Positive').mean():.0%}"); cc[1].metric("Neutral",f"{(label=='Neutral').mean():.0%}"); cc[2].metric("Negative",f"{(label=='Negative').mean():.0%}")
                 st.plotly_chart(px.histogram(pd.DataFrame({"VADER compound score":scores}),x="VADER compound score",nbins=24,color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.dataframe(pd.DataFrame({"Text":texts,"VADER score":scores,"Sentiment":label}).head(25),use_container_width=True,hide_index=True)
+                rating_candidates=[c for c in num if c!=col and df[c].nunique(dropna=True)>=2]
+                if rating_candidates:
+                    rating_col=st.selectbox("Optional numeric rating or score to compare with sentiment",rating_candidates,key="text_rating_column")
+                    sentiment_pairs=pd.DataFrame({"Sentiment":scores,rating_col:df.loc[texts.index,rating_col]}).dropna()
+                    if len(sentiment_pairs)>=3 and sentiment_pairs[rating_col].nunique()>1:
+                        rho,pval=spearmanr(sentiment_pairs[rating_col],sentiment_pairs["Sentiment"])
+                        m1,m2,m3=st.columns(3); m1.metric("Rating-sentiment Spearman ρ",f"{rho:.3f}"); m2.metric("p-value",f"{pval:.4g}"); m3.metric("Matched rows",f"{len(sentiment_pairs):,}")
+                        sentiment_pairs["Review"] = texts.loc[sentiment_pairs.index]
+                        st.plotly_chart(px.box(sentiment_pairs,x=rating_col,y="Sentiment",points="outliers",template="data_lab",title="VADER sentiment by rating",color_discrete_sequence=CHART_COLORS),use_container_width=True)
+                        rating_min,rating_max=sentiment_pairs[rating_col].min(),sentiment_pairs[rating_col].max()
+                        low_sent=sentiment_pairs["Sentiment"]<=-.4; high_rating=sentiment_pairs[rating_col]>=rating_min+.75*(rating_max-rating_min)
+                        high_sent=sentiment_pairs["Sentiment"]>=.4; low_rating=sentiment_pairs[rating_col]<=rating_min+.25*(rating_max-rating_min)
+                        disagreements=sentiment_pairs.loc[(low_sent&high_rating)|(high_sent&low_rating)].sort_values("Sentiment")
+                        if not disagreements.empty: st.markdown("**Rating and sentiment disagreements**"); st.dataframe(disagreements[[rating_col,"Sentiment","Review"]].head(30),use_container_width=True,hide_index=True)
             except ImportError: st.warning("Install vaderSentiment to enable VADER scoring.")
         with t2:
             ngram=st.select_slider("Phrase length",options=[1,2,3],value=2,format_func=lambda n:{1:"Words",2:"2-word phrases",3:"3-word phrases"}[n])
@@ -480,21 +505,40 @@ elif page=="Text analysis":
                 if pairs: st.plotly_chart(px.bar(pd.DataFrame(pairs,columns=["Phrase","Count"]).sort_values("Count"),x="Count",y="Phrase",orientation="h",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 else: st.info("No phrases found.")
             except ValueError: st.info("Not enough text to extract phrases.")
-        with t3: st.dataframe(texts.rename("Text").to_frame(),use_container_width=True)
+        with t3:
+            token_pattern=r"[A-Za-z]+(?:'[A-Za-z]+)?"
+            lengths=texts.str.findall(token_pattern).str.len()
+            a,b,c=st.columns(3); a.metric("Non-empty text rows",f"{len(texts):,}"); b.metric("Mean words",f"{lengths.mean():.1f}" if len(lengths) else "—"); c.metric("Median words",f"{lengths.median():.1f}" if len(lengths) else "—")
+            st.plotly_chart(px.histogram(pd.DataFrame({"Word count":lengths}),x="Word count",nbins=30,template="data_lab",title="Text length distribution",color_discrete_sequence=CHART_COLORS),use_container_width=True)
+            st.caption("Word counts use a simple alphabetic token rule; they are descriptive and do not remove or alter the source text.")
+        with t4: st.dataframe(texts.rename("Text").to_frame(),use_container_width=True)
 elif page=="Clustering":
     if len(num)<2: st.info("K-means needs at least two numeric variables.")
     else:
         features=st.multiselect("Variables for clustering",num,default=num[:min(3,len(num))]); k=st.slider("Number of clusters (k)",2,10,3)
+        show_elbow=st.checkbox("Show elbow diagnostics for choosing k",value=True)
         if len(features)<2: st.info("Choose at least two variables.")
         else:
             arr=SimpleImputer(strategy="median").fit_transform(df[features]); scale=StandardScaler(); X=scale.fit_transform(arr)
             if len(df)>=k:
+                if show_elbow and len(df)>=3:
+                    max_k=min(10,len(df)-1)
+                    diagnostic=[]
+                    for candidate_k in range(2,max_k+1):
+                        candidate=KMeans(n_clusters=candidate_k,random_state=42,n_init=10).fit(X)
+                        diagnostic.append({"k":candidate_k,"Within-cluster sum of squares":candidate.inertia_})
+                    st.plotly_chart(px.line(pd.DataFrame(diagnostic),x="k",y="Within-cluster sum of squares",markers=True,template="data_lab",title="K-means elbow diagnostic",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 model=KMeans(n_clusters=k,random_state=42,n_init=10); labels=model.fit_predict(X)
                 xidx,yidx=0,1
                 result=df.copy(); result["Cluster"]=labels.astype(str)
                 score=silhouette_score(X,labels,sample_size=min(2000,len(X)),random_state=42) if len(set(labels))>1 else None
                 c1,c2=st.columns(2); c1.metric("Silhouette score",f"{score:.3f}" if score is not None else "—"); c2.metric("Features",len(features))
                 st.plotly_chart(px.scatter(result,x=features[xidx],y=features[yidx],color="Cluster",template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
+                profile=result.groupby("Cluster")[features].agg(["count","mean","median"])
+                st.markdown("#### Cluster profiles")
+                st.dataframe(profile,use_container_width=True)
+                standardized_profile=pd.DataFrame(X,columns=features).assign(Cluster=labels.astype(str)).groupby("Cluster")[features].mean().reset_index().melt(id_vars="Cluster",var_name="Feature",value_name="Mean standardized value")
+                st.plotly_chart(px.bar(standardized_profile,x="Feature",y="Mean standardized value",color="Cluster",barmode="group",template="data_lab",title="Standardized cluster centers",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.download_button("Download clustered data",result.to_csv(index=False),"clustered_data.csv","text/csv")
             else: st.warning("Choose fewer clusters than rows.")
 elif page=="Regression":
@@ -542,6 +586,24 @@ elif page=="Regression":
             elif mode.startswith("Linear"):
                 X=sm.add_constant(encode_predictors(clean,predictors,references,categorical_terms,category_levels),has_constant="add"); y=clean[target]
                 fit=sm.OLS(y,X).fit(); r2=fit.rsquared; adj=fit.rsquared_adj
+                st.markdown("#### Optional holdout evaluation")
+                st.caption("Estimate out-of-sample prediction quality by fitting on a training subset and scoring untouched test rows.")
+                eval_on=st.checkbox("Evaluate on a test sample",value=False,key="ols_holdout_toggle")
+                if eval_on and len(clean)>=10:
+                    split_cols=st.columns(2)
+                    holdout_fraction=split_cols[0].slider("Test sample (%)",10,40,20,key="ols_test_fraction")/100
+                    holdout_seed=int(split_cols[1].number_input("Split random seed",min_value=0,max_value=100000,value=340,step=1,key="ols_test_seed"))
+                    train_index,test_index=train_test_split(clean.index,test_size=holdout_fraction,random_state=holdout_seed)
+                    holdout_fit=sm.OLS(y.loc[train_index],X.loc[train_index]).fit()
+                    holdout_pred=holdout_fit.predict(X.loc[test_index]); holdout_actual=y.loc[test_index]
+                    holdout_rmse=float(np.sqrt(np.mean((holdout_actual-holdout_pred)**2)))
+                    holdout_mae=float(np.mean(np.abs(holdout_actual-holdout_pred)))
+                    holdout_r2=float(1-np.sum((holdout_actual-holdout_pred)**2)/np.sum((holdout_actual-holdout_actual.mean())**2)) if holdout_actual.nunique()>1 else np.nan
+                    e1,e2,e3,e4=st.columns(4); e1.metric("Test RMSE",f"{holdout_rmse:.3f}"); e2.metric("Test MAE",f"{holdout_mae:.3f}"); e3.metric("Test R²",f"{holdout_r2:.3f}" if np.isfinite(holdout_r2) else "—"); e4.metric("Test rows",f"{len(test_index):,}")
+                    holdout_frame=pd.DataFrame({"Actual":holdout_actual,"Predicted":holdout_pred,"Residual":holdout_actual-holdout_pred})
+                    st.plotly_chart(px.scatter(holdout_frame,x="Actual",y="Predicted",template="data_lab",title="Held-out actual vs predicted").add_shape(type="line",x0=float(holdout_frame.Actual.min()),x1=float(holdout_frame.Actual.max()),y0=float(holdout_frame.Actual.min()),y1=float(holdout_frame.Actual.max()),line={"dash":"dash","color":PALETTE["mauve"]}),use_container_width=True)
+                elif eval_on:
+                    st.info("At least 10 complete rows are needed for holdout evaluation.")
                 m=st.columns(4); m[0].metric("R²",f"{r2:.3f}"); m[1].metric("Adjusted R²",f"{adj:.3f}"); m[2].metric("AIC",f"{fit.aic:.1f}"); m[3].metric("BIC",f"{fit.bic:.1f}")
                 st.markdown("#### Coefficients"); st.dataframe(pd.DataFrame({"Coefficient":fit.params,"Std. error":fit.bse,"t":fit.tvalues,"p-value":fit.pvalues}),use_container_width=True)
                 c1,c2=st.columns(2); c1.metric("RMSE",f"{np.sqrt(fit.mse_resid):.3f}"); c2.metric("Observations",f"{int(fit.nobs):,}")
