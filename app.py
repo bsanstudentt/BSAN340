@@ -682,15 +682,11 @@ elif page=="Explore":
                                 except ValueError as error:
                                     st.info(f"The group test could not be calculated: {error}")
 elif page=="Visualize":
-    st.markdown('<div class="panel-title">Chart builder</div><div class="panel-note">Choose a chart or let the app suggest a useful starting point from your columns.</div><br>',unsafe_allow_html=True)
-    chart_options=["Auto suggestion","Distribution · histogram","Compare · box plot","Relationship · scatter plot","Category · bar chart","Correlation · heatmap"]
+    st.markdown('<div class="panel-title">Chart builder</div><div class="panel-note">Choose the chart you want to build from your selected variables.</div><br>',unsafe_allow_html=True)
+    chart_options=["Distribution · histogram","Compare · box plot","Relationship · scatter plot","Category · bar chart","Correlation · heatmap"]
+    if st.session_state.get("visualize_chart") not in chart_options:
+        st.session_state.visualize_chart=chart_options[0]
     chart=st.selectbox("Visualization",chart_options,label_visibility="collapsed",key="visualize_chart")
-    if chart=="Auto suggestion":
-        if len(num)>=2: chart="Relationship · scatter plot"
-        elif len(num)==1: chart="Distribution · histogram"
-        elif cats: chart="Category · bar chart"
-        else: chart="Summary tables"
-        st.caption(f"Suggested: {chart.lower()} based on the available column types.")
     summary_variables=[]
     if chart in ["Distribution · histogram","Compare · box plot"]:
         if not num: st.info("Add a numeric column to make a distribution chart.")
@@ -833,14 +829,14 @@ elif page=="Text analysis":
                         rating_scores=[]
                         for candidate in rating_candidates:
                             candidate_pairs=pd.DataFrame({"Score":scores,"Rating":df.loc[texts.index,candidate]}).dropna()
-                            if len(candidate_pairs)>=3 and candidate_pairs["Rating"].nunique()>1:
+                            if len(candidate_pairs)>=3 and candidate_pairs["Rating"].nunique()>1 and candidate_pairs["Score"].nunique()>1:
                                 rho_value,_=spearmanr(candidate_pairs["Rating"],candidate_pairs["Score"])
                                 if np.isfinite(rho_value): rating_scores.append((abs(float(rho_value)),candidate))
                         if rating_scores:
                             st.session_state.text_analysis_rating=max(rating_scores)[1]
                     rating_col=st.selectbox("Optional numeric rating or score to compare with sentiment",rating_candidates,key="text_analysis_rating")
                     sentiment_pairs=pd.DataFrame({"Sentiment":scores,rating_col:df.loc[texts.index,rating_col]}).dropna()
-                    if len(sentiment_pairs)>=3 and sentiment_pairs[rating_col].nunique()>1:
+                    if len(sentiment_pairs)>=3 and sentiment_pairs[rating_col].nunique()>1 and sentiment_pairs["Sentiment"].nunique()>1:
                         rho,pval=spearmanr(sentiment_pairs[rating_col],sentiment_pairs["Sentiment"])
                         m1,m2,m3=st.columns(3); m1.metric("Rating-sentiment Spearman ρ",f"{rho:.3f}"); m2.metric("p-value",f"{pval:.4g}"); m3.metric("Matched rows",f"{len(sentiment_pairs):,}")
                         st.info("What stands out: "+association_interpretation(rho,pval))
@@ -859,6 +855,8 @@ elif page=="Text analysis":
                             st.markdown("**Rating and sentiment disagreements**")
                             st.caption(f"Found {len(disagreements):,} reviews in opposite rating and sentiment extremes; these may merit manual review.")
                             st.dataframe(disagreements[[rating_col,"Sentiment","Review"]].head(30),use_container_width=True,hide_index=True)
+                    elif len(sentiment_pairs)>=3:
+                        st.info("A rating-sentiment correlation is unavailable because the selected rating or calculated sentiment score is constant.")
             except ImportError: st.warning("Install vaderSentiment to enable VADER scoring.")
         with t2:
             ngram=st.select_slider("Phrase length",options=[1,2,3],value=2,format_func=lambda n:{1:"Words",2:"2-word phrases",3:"3-word phrases"}[n],key="text_analysis_ngram")
@@ -892,7 +890,7 @@ elif page=="Clustering":
         if len(features)<2: st.info("Choose at least two variables.")
         else:
             arr=SimpleImputer(strategy="median").fit_transform(df[features]); scale=StandardScaler(); X=scale.fit_transform(arr)
-            if len(df)>=k:
+            if len(df)>k:
                 if show_elbow and len(df)>=3:
                     max_k=min(10,len(df)-1)
                     diagnostic=[]
@@ -904,12 +902,14 @@ elif page=="Clustering":
                 model=KMeans(n_clusters=k,random_state=42,n_init=10); labels=model.fit_predict(X)
                 xidx,yidx=0,1
                 result=df.copy(); result["Cluster"]=labels.astype(str)
-                score=silhouette_score(X,labels,sample_size=min(2000,len(X)),random_state=42) if len(set(labels))>1 else None
+                actual_cluster_count=len(set(labels))
+                score=silhouette_score(X,labels,sample_size=min(2000,len(X)),random_state=42) if 1<actual_cluster_count<len(X) else None
                 c1,c2=st.columns(2); c1.metric("Silhouette score",f"{score:.3f}" if score is not None else "—"); c2.metric("Features",len(features))
                 cluster_counts=pd.Series(labels).value_counts().sort_index()
                 largest_cluster=int(cluster_counts.max())
-                silhouette_text="well separated" if score is not None and score>=0.5 else "somewhat separated" if score is not None and score>=0.25 else "overlapping or weakly separated"
-                st.info(f"What stands out: the clusters are {silhouette_text} by silhouette score ({score:.3f}). The largest cluster contains {largest_cluster:,} of {len(labels):,} records ({largest_cluster/len(labels):.1%}). Review the profiles below to understand what distinguishes each segment.")
+                silhouette_text="well separated" if score is not None and score>=0.5 else "somewhat separated" if score is not None and score>=0.25 else "overlapping or weakly separated" if score is not None else "not scorable because the result has fewer than two or as many clusters as rows"
+                score_label=f"{score:.3f}" if score is not None else "unavailable"
+                st.info(f"What stands out: the clusters are {silhouette_text} by silhouette score ({score_label}). The largest cluster contains {largest_cluster:,} of {len(labels):,} records ({largest_cluster/len(labels):.1%}). Review the profiles below to understand what distinguishes each segment.")
                 st.plotly_chart(px.scatter(result,x=features[xidx],y=features[yidx],color="Cluster",template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.caption(f"This plot shows cluster membership across {features[xidx]} and {features[yidx]} only. Separation here highlights visible differences on these two measures; the cluster model also uses all {len(features)} selected variables.")
                 profile=result.groupby("Cluster")[features].agg(["count","mean","median"])
