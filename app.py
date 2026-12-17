@@ -261,7 +261,12 @@ def unique_derived_name(base_name, existing_columns, created_columns):
 
 def get_data():
     if "source_data" not in st.session_state:
-        replace_source_data(demo_data(), "sample")
+        try:
+            sample_frame=demo_data()
+        except FileNotFoundError:
+            st.error("The retail example CSV is missing from this deployment. Upload a CSV or Excel file in the sidebar, or add data/retail_customer_analytics.csv to the GitHub repository beside app.py and redeploy.")
+            st.stop()
+        replace_source_data(sample_frame, "sample")
     source=st.session_state.source_data
     selected=[column for column in st.session_state.get("workspace_active_columns",source.columns.tolist()) if column in source.columns]
     data=source.loc[:,selected].copy()
@@ -397,7 +402,12 @@ with st.sidebar:
     else:
         st.session_state.ignore_upload_signature=None
     if st.button("↻  Load retail customer sample",use_container_width=True):
-        replace_source_data(demo_data(),"sample")
+        try:
+            sample_frame=demo_data()
+        except FileNotFoundError:
+            st.error("The retail example CSV is missing from this deployment. Add data/retail_customer_analytics.csv to the GitHub repository beside app.py and redeploy.")
+            st.stop()
+        replace_source_data(sample_frame,"sample")
         st.session_state.ignore_upload_signature=hashlib.sha256(up.getvalue()).hexdigest() if up else None
         st.session_state.upload_message="Loaded the sample dataset"
         st.rerun()
@@ -581,19 +591,15 @@ elif page=="Explore":
             else:
                 category_values=df[x].astype("object").where(df[x].notna(),"(missing)")
                 freq=category_values.value_counts().head(30).rename_axis(x).reset_index(name="Count")
+                freq["Share %"]=(freq["Count"]/len(df)*100).round(2)
                 st.plotly_chart(px.bar(freq,x="Count",y=x,orientation="h",template="data_lab",title=f"Frequency of {x}",color_discrete_sequence=CHART_COLORS),use_container_width=True)
                 st.dataframe(freq,use_container_width=True,hide_index=True)
                 st.caption("What stands out: "+distribution_interpretation(df[x]))
-            st.markdown("#### Summary for the same variable")
             if pd.api.types.is_numeric_dtype(df[x]):
+                st.markdown("#### Summary for the same variable")
                 summary=df[x].describe().to_frame("Value").rename(index={"count":"Count","mean":"Mean","std":"Std. dev.","min":"Minimum","25%":"25th percentile","50%":"Median","75%":"75th percentile","max":"Maximum"})
                 summary.loc["Missing"]=[int(df[x].isna().sum())]
                 st.dataframe(summary.style.format(precision=3),use_container_width=True)
-            else:
-                category_values=df[x].astype("object").where(df[x].notna(),"(missing)")
-                summary=category_values.value_counts().head(30).rename_axis(x).reset_index(name="Count")
-                summary["Share %"]=(summary["Count"]/len(df)*100).round(2)
-                st.dataframe(summary,use_container_width=True,hide_index=True)
         elif view=="Relationships":
             compare_options=[column for column in df.columns if column!=x]
             if st.button("Automatically generate comparisons",key="auto_explore_compare",help="Choose up to five compatible variables with the strongest observed associations for this variable. Review the results as exploratory leads."):
@@ -685,10 +691,12 @@ elif page=="Visualize":
         elif cats: chart="Category · bar chart"
         else: chart="Summary tables"
         st.caption(f"Suggested: {chart.lower()} based on the available column types.")
+    summary_variables=[]
     if chart in ["Distribution · histogram","Compare · box plot"]:
         if not num: st.info("Add a numeric column to make a distribution chart.")
         else:
             x=st.selectbox("Numeric variable",num,key="visualize_hist_variable")
+            summary_variables=[x]
             group_options=["None"]+cats
             if st.button("Automatically choose the strongest category split",key="auto_visualize_group",disabled=not cats):
                 suggested=suggest_comparison_columns(df,x,limit=len(df.columns))
@@ -725,6 +733,7 @@ elif page=="Visualize":
                     suggested=suggest_comparison_columns(df,auto_y,limit=len(df.columns))
                     st.session_state.visualize_scatter_color=next((column for column in suggested if column in cats),"None")
             x=st.selectbox("X axis",num,key="visualize_scatter_x"); y=st.selectbox("Y axis",[v for v in num if v!=x],key="visualize_scatter_y"); color=st.selectbox("Color by (optional)",["None"]+cats,key="visualize_scatter_color")
+            summary_variables=[x,y]
             fitline=st.checkbox("Add linear trend line",value=True,key="visualize_fitline")
             scatter_data=df[[x,y]].dropna()
             st.plotly_chart(px.scatter(df,x=x,y=y,color=color if color!="None" else None,trendline="ols" if fitline else None,template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
@@ -739,6 +748,7 @@ elif page=="Visualize":
                 suggested=suggest_comparison_columns(df,category,limit=len(df.columns))
                 st.session_state.visualize_measure=next((column for column in suggested if column in num),"Count")
             metric=st.selectbox("Measure",["Count"]+num,key="visualize_measure")
+            summary_variables=[metric] if metric!="Count" else []
             if metric=="Count": summary=df[category].fillna("(missing)").value_counts().head(30).rename_axis(category).reset_index(name="Count")
             else: summary=df.groupby(category,dropna=False)[metric].mean().sort_values(ascending=False).head(30).rename("Mean").reset_index()
             value="Count" if metric=="Count" else "Mean"
@@ -751,29 +761,45 @@ elif page=="Visualize":
     elif chart=="Correlation · heatmap":
         if len(num)<2: st.info("Add at least two numeric variables to calculate correlations.")
         else:
+            if st.button("Automatically choose related variables",key="auto_visualize_corr_variables",help="Selects the variables that form the strongest numeric correlations for a compact heatmap."):
+                pair_scores=[]
+                for i,left in enumerate(num):
+                    for right in num[i+1:]:
+                        pair=df[[left,right]].dropna()
+                        if len(pair)>=3 and pair[left].nunique()>1 and pair[right].nunique()>1:
+                            correlation=abs(float(pair[left].corr(pair[right])))
+                            if np.isfinite(correlation): pair_scores.append((correlation,left,right))
+                chosen=[]
+                for _,left,right in sorted(pair_scores,reverse=True):
+                    for column in (left,right):
+                        if column not in chosen: chosen.append(column)
+                    if len(chosen)>=8: break
+                st.session_state.visualize_corr_variables=chosen[:8] if len(chosen)>=2 else num[:min(8,len(num))]
+            corr_variables=st.multiselect("Variables in heatmap",num,default=num,key="visualize_corr_variables")
+            summary_variables=list(corr_variables)
             method=st.selectbox("Correlation method",["pearson","spearman","kendall"],key="visualize_corr_method")
-            corr=df[num].corr(method=method)
-            st.plotly_chart(px.imshow(corr,text_auto=".2f",zmin=-1,zmax=1,color_continuous_scale=CORRELATION_SCALE,aspect="auto",template="data_lab",labels={"color":"Correlation"}),use_container_width=True)
-            st.dataframe(corr.style.format("{:.3f}"),use_container_width=True)
-            upper=corr.where(np.triu(np.ones(corr.shape),k=1).astype(bool)).stack()
-            if not upper.empty:
-                strongest=upper.abs().idxmax(); value=float(upper.loc[strongest])
-                st.caption(f"What stands out: {strongest[0]} and {strongest[1]} have the strongest pairwise {method} relationship (r = {value:.3f}, {('positive' if value>0 else 'negative')} direction). This is descriptive and does not establish cause and effect.")
+            if len(corr_variables)<2:
+                st.info("Select at least two numeric variables.")
+            else:
+                corr=df[corr_variables].corr(method=method)
+                st.plotly_chart(px.imshow(corr,text_auto=".2f",zmin=-1,zmax=1,color_continuous_scale=CORRELATION_SCALE,aspect="auto",template="data_lab",labels={"color":"Correlation"}),use_container_width=True)
+                st.dataframe(corr.style.format("{:.3f}"),use_container_width=True)
+                upper=corr.where(np.triu(np.ones(corr.shape),k=1).astype(bool)).stack()
+                if not upper.empty:
+                    strongest=upper.abs().idxmax(); value=float(upper.loc[strongest])
+                    st.caption(f"What stands out: {strongest[0]} and {strongest[1]} have the strongest pairwise {method} relationship (r = {value:.3f}, {('positive' if value>0 else 'negative')} direction). This is descriptive and does not establish cause and effect.")
     else:
         st.info("This dataset has no numeric or categorical fields available for a chart. Summary tables are below.")
-    st.markdown("#### Summary statistics")
-    if num:
-        numeric_summary=df[num].describe().T.rename(columns={"count":"Count","mean":"Mean","std":"Std. dev.","min":"Minimum","25%":"25th pct.","50%":"Median","75%":"75th pct.","max":"Maximum"})
-        numeric_summary.insert(1,"Missing",df[num].isna().sum())
-        numeric_summary.insert(2,"Missing %",(df[num].isna().mean()*100).round(1))
+    selected_numeric=[column for column in dict.fromkeys(summary_variables) if column in num]
+    if selected_numeric:
+        st.markdown("#### Summary statistics for selected variables")
+        numeric_summary=df[selected_numeric].describe().T.rename(columns={"count":"Count","mean":"Mean","std":"Std. dev.","min":"Minimum","25%":"25th pct.","50%":"Median","75%":"75th pct.","max":"Maximum"})
+        numeric_summary.insert(1,"Missing",df[selected_numeric].isna().sum())
+        numeric_summary.insert(2,"Missing %",(df[selected_numeric].isna().mean()*100).round(1))
         st.dataframe(numeric_summary.style.format(precision=2),use_container_width=True)
-        st.caption(f"What stands out: {len(num)} numeric variables are summarized. Compare mean with median for skew and Missing % to judge how much data supports each field.")
-    if cats:
-        categorical_summary=pd.DataFrame({"Type":df[cats].dtypes.astype(str),"Count":df[cats].count(),"Missing":df[cats].isna().sum(),"Unique":df[cats].nunique(),"Most common":df[cats].apply(lambda s:s.mode().iloc[0] if not s.mode().empty else ""),"Frequency":df[cats].apply(lambda s:int(s.value_counts().iloc[0]) if not s.value_counts().empty else 0)})
-        st.dataframe(categorical_summary,use_container_width=True)
-        if not categorical_summary.empty:
-            most_common=categorical_summary["Frequency"].idxmax()
-            st.caption(f"What stands out: {categorical_summary.loc[most_common,'Most common']} is the most frequent level of {most_common} ({categorical_summary.loc[most_common,'Frequency']:,} rows). Check Unique counts for fields with many distinct labels.")
+        st.caption(f"Showing summary statistics only for the selected numeric field(s): {', '.join(selected_numeric)}. For count-based category charts, use the chart table above.")
+    elif chart=="Category · bar chart" and st.session_state.get("visualize_measure")=="Count":
+        st.caption("This count chart summarizes a categorical variable; its counts are shown in the chart table above.")
 elif page=="Text analysis":
     text_cols=[c for c in df.columns if is_text_column(df[c])]
     if not text_cols:
@@ -820,6 +846,11 @@ elif page=="Text analysis":
                         st.info("What stands out: "+association_interpretation(rho,pval))
                         sentiment_pairs["Review"] = texts.loc[sentiment_pairs.index]
                         st.plotly_chart(px.box(sentiment_pairs,x=rating_col,y="Sentiment",points="outliers",template="data_lab",title="VADER sentiment by rating",color_discrete_sequence=CHART_COLORS),use_container_width=True)
+                        sentiment_by_rating=sentiment_pairs.groupby(rating_col,dropna=False)["Sentiment"].median().dropna()
+                        if not sentiment_by_rating.empty:
+                            high_rating=sentiment_by_rating.idxmax()
+                            low_rating=sentiment_by_rating.idxmin()
+                            st.caption(f"What stands out: median sentiment is highest for {rating_col} = {high_rating} ({sentiment_by_rating.loc[high_rating]:.3f}) and lowest for {low_rating} ({sentiment_by_rating.loc[low_rating]:.3f}).")
                         rating_min,rating_max=sentiment_pairs[rating_col].min(),sentiment_pairs[rating_col].max()
                         low_sent=sentiment_pairs["Sentiment"]<=-.4; high_rating=sentiment_pairs[rating_col]>=rating_min+.75*(rating_max-rating_min)
                         high_sent=sentiment_pairs["Sentiment"]>=.4; low_rating=sentiment_pairs[rating_col]<=rating_min+.25*(rating_max-rating_min)
@@ -880,6 +911,7 @@ elif page=="Clustering":
                 silhouette_text="well separated" if score is not None and score>=0.5 else "somewhat separated" if score is not None and score>=0.25 else "overlapping or weakly separated"
                 st.info(f"What stands out: the clusters are {silhouette_text} by silhouette score ({score:.3f}). The largest cluster contains {largest_cluster:,} of {len(labels):,} records ({largest_cluster/len(labels):.1%}). Review the profiles below to understand what distinguishes each segment.")
                 st.plotly_chart(px.scatter(result,x=features[xidx],y=features[yidx],color="Cluster",template="data_lab",color_discrete_sequence=CHART_COLORS),use_container_width=True)
+                st.caption(f"This plot shows cluster membership across {features[xidx]} and {features[yidx]} only. Separation here highlights visible differences on these two measures; the cluster model also uses all {len(features)} selected variables.")
                 profile=result.groupby("Cluster")[features].agg(["count","mean","median"])
                 st.markdown("#### Cluster profiles")
                 st.dataframe(profile,use_container_width=True)
@@ -898,20 +930,16 @@ elif page=="Regression":
     if (is_linear and len(num)<2) or (mode.startswith("Logistic") and not binary_targets): st.info("Choose a numeric outcome for linear regression or a two-class outcome for logistic regression.")
     else:
         target=st.selectbox("Outcome variable",target_options,key=f"regression_target_{mode}")
+        if is_linear:
+            st.caption("Choose the outcome you want to predict first, then use Automatically suggest predictors. You can edit the suggested predictors afterward.")
         high_cardinality_text=[x for x in df.columns if is_text_column(df[x]) and df[x].nunique()>30]
         predictor_options=[c for c in df.columns if c!=target and c not in high_cardinality_text]
         default_predictors=predictor_options if mode=="OLS variable selection" else [c for c in num if c!=target][:min(2,len(num)-1)]
         if st.button("Automatically suggest predictors",key="auto_regression_predictors",help="Ranks candidate variables by their individual association with the outcome. You can add or remove any suggested variable below."):
             st.session_state[f"regression_predictors_{mode}_{target}"]=suggest_regression_predictors(df,target,predictor_options,limit=5)
         predictors=st.multiselect("Candidate predictors" if mode=="OLS variable selection" else "Predictors",predictor_options,default=default_predictors,key=f"regression_predictors_{mode}_{target}")
-        automatic_ols=False
         if mode=="Linear regression (OLS)":
-            automatic_ols=st.checkbox("Automatically select the best predictor set",value=False,key="regression_linear_auto_select",help="Search the selected candidate variables with forward, backward, or stepwise AIC/BIC selection and display the resulting equation. You can still add or remove candidates above.")
-            st.caption("Edit Predictors to add or remove candidate variables. When automatic selection is on, the final equation uses the subset favored by your selected AIC/BIC procedure.")
-            if automatic_ols:
-                auto_controls=st.columns(2)
-                auto_method=auto_controls[0].selectbox("Automatic selection process",["Forward","Backward","Stepwise"],key="regression_auto_method")
-                auto_criterion=auto_controls[1].selectbox("Automatic selection criterion",["AIC","BIC"],key="regression_auto_criterion")
+            st.caption("Add or remove predictors in the list above to change the fitted equation.")
         if predictors:
             clean=df[[target]+predictors].dropna()
             references={}
@@ -950,16 +978,6 @@ elif page=="Regression":
             elif mode.startswith("Linear"):
                 model_predictors=list(predictors)
                 model_categorical_terms=list(categorical_terms)
-                if automatic_ols:
-                    candidate_design=sm.add_constant(encode_predictors(clean,predictors,references,categorical_terms,category_levels),has_constant="add")
-                    if len(clean)<=candidate_design.shape[1]:
-                        st.warning("There are too few complete rows for automatic selection with these candidates. Reduce the candidate variables or use manual OLS.")
-                    else:
-                        selected_terms,auto_fit,selection_trace=select_ols_terms(clean,target,predictors,auto_method,auto_criterion,references,categorical_terms,category_levels)
-                        model_predictors=selected_terms
-                        model_categorical_terms=[column for column in categorical_terms if column in model_predictors]
-                        st.caption(f"Automatic {auto_method.lower()} selection chose {len(model_predictors)} of {len(predictors)} candidate variables using {auto_criterion}. The search minimizes {auto_criterion} along its selection path; it is a data-driven model choice, not proof of causation.")
-                        st.write("Selected variables: "+(", ".join(model_predictors) if model_predictors else "intercept only"))
                 X=sm.add_constant(encode_predictors(clean,model_predictors,references,model_categorical_terms,category_levels),has_constant="add"); y=clean[target]
                 fit=sm.OLS(y,X).fit(); r2=fit.rsquared; adj=fit.rsquared_adj
                 st.markdown("#### Optional holdout evaluation")
@@ -1062,13 +1080,16 @@ elif page=="Regression":
                             cm=confusion_matrix(yte,pred,labels=[negative_class,positive_class])
                             tn,fp,fn,tp=cm.ravel()
                             accuracy=(tp+tn)/len(yte)
-                            metrics={"Accuracy":accuracy,"Misclassification rate":(fp+fn)/len(yte),"True positive rate (sensitivity)":tp/(tp+fn) if tp+fn else np.nan,"False positive rate":fp/(fp+tn) if fp+tn else np.nan,"True negative rate (specificity)":tn/(tn+fp) if tn+fp else np.nan,"False negative rate":fn/(tp+fn) if tp+fn else np.nan,"Total classification cost":fp_cost*fp+fn_cost*fn}
+                            false_positive_total_cost=fp_cost*fp
+                            false_negative_total_cost=fn_cost*fn
+                            total_classification_cost=false_positive_total_cost+false_negative_total_cost
+                            metrics={"Accuracy":accuracy,"Misclassification rate":(fp+fn)/len(yte),"True positive rate (sensitivity)":tp/(tp+fn) if tp+fn else np.nan,"False positive rate":fp/(fp+tn) if fp+tn else np.nan,"True negative rate (specificity)":tn/(tn+fp) if tn+fp else np.nan,"False negative rate":fn/(tp+fn) if tp+fn else np.nan,"Total false positive cost":false_positive_total_cost,"Total false negative cost":false_negative_total_cost,"Total classification cost":total_classification_cost}
                             m=st.columns(4); m[0].metric("Test accuracy",f"{accuracy:.3f}"); m[1].metric("Misclassification rate",f"{metrics['Misclassification rate']:.3f}"); m[2].metric("Test rows",len(yte)); m[3].metric("Cutoff",f"{cutoff:.3f}")
                             st.markdown("#### Test-set confusion matrix")
                             st.dataframe(pd.DataFrame(cm,index=[f"Actual {negative_class}",f"Actual {positive_class}"],columns=[f"Predicted {negative_class}",f"Predicted {positive_class}"]),use_container_width=True)
                             st.markdown("#### Classification rates")
                             st.dataframe(pd.Series(metrics,name="Holdout results").to_frame().style.format("{:.4f}"),use_container_width=True)
-                            st.info(f"What stands out: sensitivity is {metrics['True positive rate (sensitivity)']:.1%} and specificity is {metrics['True negative rate (specificity)']:.1%} for the selected positive class. The confusion matrix shows which class contributes most to errors; total classification cost reflects the false-positive and false-negative costs you entered.")
+                            st.info(f"What stands out: sensitivity is {metrics['True positive rate (sensitivity)']:.1%} and specificity is {metrics['True negative rate (specificity)']:.1%} for the selected positive class. Estimated false-positive cost is {false_positive_total_cost:.4g}, false-negative cost is {false_negative_total_cost:.4g}, and total cost is {total_classification_cost:.4g} using your per-error cost inputs.")
                             fpr,tpr,_=roc_curve((yte==positive_class).astype(int),test_probability)
                             auc_value=roc_auc_score((yte==positive_class).astype(int),test_probability)
                             roc_frame=pd.DataFrame({"False positive rate":fpr,"True positive rate":tpr})
